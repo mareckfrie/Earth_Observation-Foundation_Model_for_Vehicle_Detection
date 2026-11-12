@@ -1,8 +1,13 @@
 import os
 import numpy as np
+import torch 
 
 
 
+
+# Project variables
+num_classes = 15  # DOTA-v1.5
+device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
 # Loads the dataset into (X, Y) 
 def load_local_split(split_folder, sequence_name, type_img = "Images", type_label = "labelTxt-"):
@@ -19,3 +24,12 @@ def load_local_split(split_folder, sequence_name, type_img = "Images", type_labe
         labels.append(label_full_path)
 
     return np.array(images), np.array(labels)
+
+
+
+# Load your weights from previous training
+def load_weights(Builder, savepoint):
+    new_model = Builder(num_classes= num_classes).to(device)
+    new_model.load_state_dict(torch.load(f'{savepoint}'), weights_only = True)
+    new_model.eval()
+    return new_model
