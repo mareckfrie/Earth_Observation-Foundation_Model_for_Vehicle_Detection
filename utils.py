@@ -33,3 +33,9 @@ def load_weights(Builder, savepoint):
     new_model.load_state_dict(torch.load(f'{savepoint}'), weights_only = True)
     new_model.eval()
     return new_model
+
+import os
+import shutil
+
+print("PATH:", os.environ.get("PATH"))
+print("NVIDIA:", shutil.which("nvidia-smi"))
