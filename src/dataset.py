@@ -105,7 +105,7 @@ def chip_dataset(X, phase="training"):
 #############################################
 
 # BBOX<->Chip coherence
-def bbox_chipping(root, png, txt, chip_size = 224, phase = "training"):
+def bbox_chipping(png, txt,root, chip_size = 256, phase = "training"):
     # Location of the chiped txt
     outdir_txt = os.path.join(root, phase, f"Chips_label_{phase}")
     stem_txt = os.path.splitext(os.path.basename(txt))[0]
@@ -144,7 +144,8 @@ def bbox_chipping(root, png, txt, chip_size = 224, phase = "training"):
                 f.writelines(f"{line}\t{class_}\n" for line, class_ in bbox_chip)
         else:
             print(f"Impossible to chip find matching bbox on chip {stem_png}_x0_{x0}y0_{y0}")
-            os.remove(os.path.join(root,phase,f"Chips_{phase}",f"{stem_png}_x{x0}_y{y0}.png"))
+            with open(os.path.join(outdir_txt,f"{stem_txt}_x{x0}_y{y0}.txt"), 'w') as f:
+                f.writelines(f"none none none none none none none none background")
 
                 
             
