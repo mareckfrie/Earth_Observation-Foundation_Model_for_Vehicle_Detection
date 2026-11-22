@@ -155,7 +155,7 @@ class ChipDataset(Dataset):
         return X_tensor, y_tensor
 
     # Model
-EPOCHS, LEARNING_RATE, BATCH_SIZE = 30, 1e-5, 4
+EPOCHS, LEARNING_RATE, BATCH_SIZE = 30, 1e-3, 16
 loss_function = nn.CrossEntropyLoss()
 class_selected = 'large-vehicle'
 
@@ -166,7 +166,7 @@ train_dataloader = DataLoader(train_dataset, batch_size=BATCH_SIZE, shuffle=True
 
 
 
-history = {'train_loss': [], 'train_acc': [], 'train_precison': [],'train_recall':[], 'train_f1':[], 'train_IoU': [], 'val_loss': [], 'val_acc': []}
+history = {'train_loss': [], 'train_acc': [], 'train_precision': [],'train_recall':[], 'train_f1':[], 'train_IoU': [], 'val_loss': [], 'val_acc': []}
 config = {
     "model": {
         "architecture": "MobileNet",
@@ -238,11 +238,10 @@ def load_weights(Builder, savepoint):
 
 
 # Training loop per epoch
-def training_loop(dataloader, loss_fn, class_selected=class_selected):
-    model = MobileNet(num_classes).to(device)
-    optimizer = torch.optim.Adam(model.parameters(), lr=LEARNING_RATE)
+def training_loop(model, optimizer, dataloader, loss_fn, class_selected=class_selected):
+
     loss_ = []
-    TP, total= 0,0
+    TP, FP, FN, TN, total= 0,0,0,0,0
     for (X, y) in dataloader:
         X , y = X.to(device), y.to(device)
         
@@ -258,15 +257,20 @@ def training_loop(dataloader, loss_fn, class_selected=class_selected):
         loss_.append(loss.item())
        
         # Metrics
-        TP += (output.argmax(1) == ChipDataset.get_index(class_name=class_selected) & y == class_selected).sum().item()
-        FP += (output.argmax(1) == ChipDataset.get_index(class_name=class_selected) & y != class_selected).sum().item()
-        FN += (output.argmax(1) != ChipDataset.get_index(class_name=class_selected) & y == class_selected).sum().item()
-        TN += (output.argmax(1) != ChipDataset.get_index(class_name=class_selected) & y != class_selected).sum().item()
+        pred = output.argmax(dim=1)
+        target = train_dataset.get_index(class_selected)
+        TP += ((pred == target) & (y == target)).sum().item()
+        FP += ((pred == target) & (y != target)).sum().item()
+        FN += ((pred != target) & (y == target)).sum().item()
+        #TP += (output.argmax(1) == ChipDataset.get_index(class_name=class_selected) & y == class_selected).sum().item()
+        #FP += (output.argmax(1) == ChipDataset.get_index(class_name=class_selected) & y != class_selected).sum().item()
+        #FN += (output.argmax(1) != ChipDataset.get_index(class_name=class_selected) & y == class_selected).sum().item()
+        TN += ((pred != target) & (y != target)).sum().item()
         total += y.size(0)
 
 
     # Metrics computing
-    accuracy = TP + TN / total
+    accuracy = (TP + TN) / total
     precision = TP/ (TP+FP)
     recall = TP/(TP+FN)
     IoU = TP / (TP + FP + FN)
@@ -280,9 +284,11 @@ def training_loop(dataloader, loss_fn, class_selected=class_selected):
 
 #  Full training
 def full_training(dataloader, EPOCHS = EPOCHS):
+    model = MobileNet(num_classes).to(device)
+    optimizer = torch.optim.Adam(model.parameters(), lr=LEARNING_RATE)
     for epoch in range(EPOCHS):
         # metrics extraction
-        loss_, accuracy, precision, recall, IoU, f1 = training_loop(dataloader=dataloader,loss_fn=loss_function)
+        loss_, accuracy, precision, recall, IoU, f1 = training_loop(model=model,optimizer=optimizer,dataloader=dataloader,loss_fn=loss_function)
         epoch_loss = np.mean(loss_)
         history['train_loss'].append(epoch_loss)
         history['train_acc'].append(accuracy)
@@ -291,7 +297,7 @@ def full_training(dataloader, EPOCHS = EPOCHS):
         history['train_IoU'].append(IoU)
         history['train_f1'].append(f1)
         print('Training')
-        print(f'Epoch {epoch+1}-------------------- \n Loss: {epoch_loss} \n Precision: {precision:.2%}')
+        print(f'Epoch {epoch+1}-------------------- \n Loss: {epoch_loss} \n Accuracy: {accuracy:.2%} \n Precision: {precision:.2%} \n Recall: {recall:.2%} \n IoU: {IoU:.2%} \n f1: {f1:.2%}')
 
 full_training(train_dataloader)
 
