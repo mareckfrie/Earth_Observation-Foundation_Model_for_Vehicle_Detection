@@ -1,0 +1,185 @@
+# ==============================================================================
+# Space_DP - Master Project Configuration
+# Satellite Object Detection & Distillation Pipeline (DOTA-v1.5 / SAR)
+# ==============================================================================
+
+project:
+  name: "Space_DP"
+  version: "0.1.0"
+  description: "Vehicle and Large Vehicle Detection in Earth Observation Satellite Imagery"
+  seed: 42
+
+# ------------------------------------------------------------------------------
+# System & Hardware Settings
+# ------------------------------------------------------------------------------
+system:
+  device: "cuda"            # "cuda" (preferred) or "cpu"
+  seed: 42
+  deterministic: true
+  benchmark: true
+
+# ------------------------------------------------------------------------------
+# File System Paths (resolved relative to repository root)
+# ------------------------------------------------------------------------------
+paths:
+  dataset_root: "DATASET_MIDTERM"
+  checkpoints_dir: "checkpoints"
+  outputs_dir: "outputs"
+  logs_dir: "logs"
+  legacy_checkpoints_dir: "Saving_CNN_Baseline"
+
+  splits:
+    train:
+      sequence_name: "training"
+      img_type: "Chips"
+      label_type: "Chips_label_"
+      raw_img_type: "Images"
+      raw_label_type: "labelTxt-"
+    val:
+      sequence_name: "validation"
+      img_type: "Chips"
+      label_type: "Chips_label_"
+      raw_img_type: "Images"
+      raw_label_type: "labelTxt-"
+    test:
+      sequence_name: "test"
+      img_type: "Chips"
+      label_type: "Chips_label_"
+      raw_img_type: "Images"
+      raw_label_type: "labelTxt-"
+
+# ------------------------------------------------------------------------------
+# Data Preprocessing & Chipping Parameters
+# ------------------------------------------------------------------------------
+preprocessing:
+  chip_size: 512            # Original slice dimension
+  overlap: 0.4              # 40% overlap between adjacent chips
+  stride: 307               # Computed: int(chip_size * (1 - overlap))
+  bbox_chip_size: 256
+  pattern: "_x(-?\\d+)_y(-?\\d+)"
+  yolo_export_dir: "DATASET_MIDTERM/yolo_dataset"
+
+# ------------------------------------------------------------------------------
+# Dataset & DataLoader Parameters
+# ------------------------------------------------------------------------------
+dataset:
+  tensor_size: [256, 256]   # [height, width] fed into MobileNet (padded/resized)
+  in_channels: 3            # RGB channels (first 3 channels of GeoTIFF/PNG)
+  normalization_factor: 255.0
+
+  # Target class for single-class detection / binary weighting
+  class_selected: "large-vehicle"
+  target_weight: 5.0        # Ponderation weight for cross-entropy loss
+
+  # DOTA-v1.5 Class Vocabulary (15 original classes + background)
+  num_classes: 16
+  classes:
+    - "baseball-diamond"    # 0
+    - "basketball-court"    # 1
+    - "bridge"              # 2
+    - "ground-track-field"   # 3
+    - "harbor"              # 4
+    - "helicopter"          # 5
+    - "large-vehicle"        # 6 (target)
+    - "plane"               # 7
+    - "roundabout"          # 8
+    - "ship"                # 9
+    - "small-vehicle"       # 10
+    - "soccer-ball-field"   # 11
+    - "storage-tank"        # 12
+    - "swimming-pool"       # 13
+    - "tennis-court"        # 14
+    - "background"          # 15
+
+# ------------------------------------------------------------------------------
+# Model Selection & Architecture
+# Available choices: "mobilenet", "yolov8"
+# ------------------------------------------------------------------------------
+model:
+  type: "mobilenet"         # "mobilenet" or "yolov8"
+
+  mobilenet:
+    num_classes: 16
+    in_channels: 3
+    dropout: 0.3
+    stem_channels: 32
+    stem_stride: 2
+    head_channels: 512
+
+  yolov8:
+    model_name: "yolov8n.pt"  # "yolov8n.pt", "yolov8s.pt", or path to custom weights
+    task: "detect"
+    imgsz: 512
+    conf_threshold: 0.25
+    iou_threshold: 0.45
+    target_classes:
+      - "large-vehicle"
+      - "small-vehicle"
+    yolo_data_yaml: "config/experiments/dota_yolo.yaml"
+
+# ------------------------------------------------------------------------------
+# Distillation Settings (CWD & Logit Distillation)
+# ------------------------------------------------------------------------------
+distillation:
+  enabled: false
+  teacher:
+    model_type: "yolov8"
+    weights: "checkpoints/teacher_best.pt"
+  temperature: 4.0
+  alpha: 0.5                # Weight for hard label loss vs distillation loss
+  cwd_weight: 1.0           # Weight for Channel-Wise Distillation (CWD) feature loss
+  logit_weight: 0.5         # Weight for soft logit KL-divergence loss
+
+# ------------------------------------------------------------------------------
+# Training Hyperparameters
+# ------------------------------------------------------------------------------
+training:
+  epochs: 30
+  batch_size: 16
+  learning_rate: 0.001       # 1e-3
+
+  optimizer:
+    name: "Adam"
+    lr: 0.001
+    betas: [0.9, 0.999]
+    eps: 1.0e-08
+    weight_decay: 0.0
+
+  loss:
+    name: "CrossEntropyLoss"
+    weighted: true
+    target_class: "large-vehicle"
+    target_weight: 5.0
+
+  dataloader:
+    num_workers: 2
+    pin_memory: true
+    shuffle_train: true
+    shuffle_val: false
+
+  early_stopping:
+    enabled: true
+    patience: 10
+    monitor: "val_loss"
+    mode: "min"
+
+# ------------------------------------------------------------------------------
+# Evaluation & Checkpoint Tracking
+# ------------------------------------------------------------------------------
+evaluation:
+  batch_size: 16
+  metrics:
+    - "loss"
+    - "accuracy"
+    - "precision"
+    - "recall"
+    - "IoU"
+    - "f1"
+
+checkpoint:
+  save_latest: true
+  save_best: true
+  save_config: true
+  monitor_metric: "val_loss"
+  mode: "min"
+  log_filename: "training_log.csv"

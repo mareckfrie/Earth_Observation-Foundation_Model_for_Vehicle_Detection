@@ -1,21 +1,108 @@
-## Foundation Model to CNN Pipeline
-### Proof of concept: Vehicule detection Model trained on DOTA-v1.5
-This project aims to build a full pipeline of foundation model distillation to CNN for object detection in earth observation. It will cover a data-pipeline fine-tuned especially for Satellite data, such as rasterio. We will then present a proof of concept with a large vehicule detection case, fine-tuned on DOTA-v1.5.
+# Space_DP: Satellite Vehicle Detection & Distillation Pipeline
 
-## 1-Data pipeline
+A modular Python package for vehicle and large-vehicle detection in satellite Earth observation imagery (DOTA-v1.5 and Sentinel-1 SAR), featuring:
+- **MobileNet**: Ultra-lightweight separable CNN baseline designed for edge deployment on NVIDIA Jetson.
+- **YOLOv8**: State-of-the-art detector for vehicle object detection (`large-vehicle` and `small-vehicle`).
+- **Knowledge Distillation**: Channel-Wise Distillation (CWD) and logit distillation losses to transfer representations from foundation models to compact edge models.
+- **Scene-Level Splitting & Slicing**: Geospatial chipping with strict scene-level partitioning to prevent spatial data leakage.
 
+---
 
+## 1. Installation
 
-## 2-CNN Baseline to beat
+Clone the repository and install it in editable mode inside your conda or virtual environment:
 
+```bash
+# Option A: With pip in editable mode
+pip install -e .
 
-## 3-Distillation
+# Option B: With requirements.txt
+pip install -r requirements.txt
+```
 
+---
 
+## 2. Project Architecture
 
-## 4-PoC: vehicule detection
+```text
+Space_DP/
+├── config/
+│   ├── config.yaml                    # Master project configuration (paths, classes, hyperparameters)
+│   └── experiments/
+│       └── yolov8_vehicle.yaml        # Specific experiment configuration
+├── notebooks/                         # DEMOS ONLY (EDA, visualizations, qualitative checks)
+│   ├── data_processing.ipynb
+│   └── Baseline_CNN_MobileNet.ipynb
+├── scripts/                           # Thin CLI entry points
+│   ├── train.py                       # Training launcher (--config)
+│   ├── evaluate.py                    # Model evaluation (--config, --checkpoint)
+│   └── prepare_data.py                # Chipping & dataset conversion (--config)
+├── src/                               # Reusable library package (space-dp)
+│   ├── __init__.py
+│   ├── config.py                      # load_config(): YAML loading & path resolution
+│   ├── dataset.py                     # ChipDataset, scene-level splits, chipping, YOLO export
+│   ├── models.py                      # MobileNet, YOLOv8Detector, build_model factory
+│   ├── distillation.py                # CWD & Logit Distillation losses
+│   ├── training.py                    # Training & validation engines, checkpointing
+│   └── utils.py                       # Seeding, metrics, plotting, BBOX visualization
+├── checkpoints/                       # Saved model checkpoints (.pt)
+├── outputs/                           # Metric curves and figures
+├── logs/                              # CSV training logs
+├── pyproject.toml                     # Package dependencies and metadata
+└── MIGRATION.md                       # Verification mapping of notebook cells to src/
+```
 
+---
 
+## 3. Usage & CLI Entry Points
 
+All scripts run from the repository root and read all variables from YAML:
 
+### A. Preprocess & Chip Raw Satellite Imagery
+```bash
+# Chip raw training scenes into 512x512 overlapping chips
+python scripts/prepare_data.py --config config/config.yaml --phase training
 
+# Export chipped annotations to YOLOv8 format
+python scripts/prepare_data.py --config config/config.yaml --export-yolo
+```
+
+### B. Train Models (MobileNet or YOLOv8)
+```bash
+# Train the baseline MobileNet model
+python scripts/train.py --config config/config.yaml
+
+# Train the YOLOv8 vehicle detector
+python scripts/train.py --config config/experiments/yolov8_vehicle.yaml
+```
+
+### C. Evaluate Checkpoints
+```bash
+# Evaluate a trained MobileNet checkpoint on the validation set
+python scripts/evaluate.py --config config/config.yaml --checkpoint checkpoints/best.pt --split validation
+```
+
+---
+
+## 4. Python API Usage in Notebooks
+
+In your notebooks, you can now import everything directly:
+
+```python
+from src.config import load_config
+from src.dataset import ChipDataset, load_local_split
+from src.models import build_model
+from src.utils import show_chipped_bbox
+
+# 1. Load config
+cfg = load_config("config/config.yaml")
+
+# 2. Inspect a chipped sample
+show_chipped_bbox(
+    "DATASET_MIDTERM/validation/Chips_validation/P0000_x1535_y3684.png",
+    "DATASET_MIDTERM/validation/Chips_label_validation/P0000_x1535_y3684.txt"
+)
+
+# 3. Instantiate model
+model = build_model(cfg)
+```

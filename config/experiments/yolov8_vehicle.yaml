@@ -1,0 +1,46 @@
+# ==============================================================================
+# Space_DP - Experiment: YOLOv8 Large Vehicle Detection
+# ==============================================================================
+
+project:
+  name: "Space_DP_YOLOv8_Vehicles"
+  version: "0.1.0"
+  seed: 42
+
+system:
+  device: "cuda"
+
+paths:
+  dataset_root: "DATASET_MIDTERM"
+  checkpoints_dir: "checkpoints/yolov8_vehicles"
+  outputs_dir: "outputs/yolov8_vehicles"
+  logs_dir: "logs/yolov8_vehicles"
+
+dataset:
+  tensor_size: [512, 512]
+  target_classes:
+    - "large-vehicle"
+    - "small-vehicle"
+  class_mapping:
+    0: "large-vehicle"
+    1: "small-vehicle"
+
+model:
+  type: "yolov8"
+  yolov8:
+    model_name: "yolov8n.pt"   # Pretrained nano backbone for edge/Jetson target
+    task: "detect"
+    imgsz: 512
+    conf_threshold: 0.25
+    iou_threshold: 0.45
+
+training:
+  epochs: 50
+  batch_size: 16
+  learning_rate: 0.01
+  optimizer:
+    name: "auto"
+  dataloader:
+    num_workers: 4
+    pin_memory: true
+    shuffle_train: true
