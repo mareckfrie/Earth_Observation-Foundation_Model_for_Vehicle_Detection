@@ -21,7 +21,10 @@ from src.utils import (
     save_checkpoint,
     seed_everything,
 )
+import warnings
+from rasterio.errors import NotGeoreferencedWarning
 
+warnings.filterwarnings("ignore", category=NotGeoreferencedWarning)
 
 def build_loss_function(config: Dict[str, Any], device: torch.device) -> nn.Module:
     """Build loss function with optional class weighting from config.
