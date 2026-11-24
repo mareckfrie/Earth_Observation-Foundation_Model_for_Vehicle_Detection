@@ -264,4 +264,10 @@ def build_model(config: Dict[str, Any], device: Optional[torch.device] = None) -
             target_classes=target_classes,
         )
 
+    if model_type == "ViT_teacher":
+        VT_cfg = model_cfg.get("ViT_Teacher",{})
+        # Build a VIT class
+    if model_type == "ViT_Student":
+        VS_cfg = model_cfg.get("ViT_Student", {})
+
     raise ValueError(f"Unknown model type in config: {model_type}")

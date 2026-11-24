@@ -11,6 +11,10 @@ from src.distillation import (
     ChannelWiseDistillationLoss,
     CombinedDistillationLoss,
     LogitDistillationLoss,
+    compare_models,
+    distill_model,
+    evaluate_model,
+    knowledge_distillation,
 )
 from src.models import MobileNet, YOLOv8Detector, build_model
 from src.training import train_model, train_yolo
@@ -37,6 +41,10 @@ __all__ = [
     "ChannelWiseDistillationLoss",
     "LogitDistillationLoss",
     "CombinedDistillationLoss",
+    "knowledge_distillation",
+    "distill_model",
+    "evaluate_model",
+    "compare_models",
     "train_model",
     "train_yolo",
     "compute_classification_metrics",

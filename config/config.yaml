@@ -92,11 +92,13 @@ dataset:
     - "background"          # 15
 
 # ------------------------------------------------------------------------------
-# Model Selection & Architecture
+# Model Selection & Architecture CNN part
 # Available choices: "mobilenet", "yolov8"
 # ------------------------------------------------------------------------------
 model:
   type: "mobilenet"         # "mobilenet" or "yolov8"
+  teacher_name: "yolov8"
+  student_name: "mobilenet"
 
   mobilenet:
     num_classes: 16
@@ -117,18 +119,32 @@ model:
       - "small-vehicle"
     yolo_data_yaml: "config/experiments/dota_yolo.yaml"
 
+  ViT_teacher:
+
+
+  ViTstudent: 
+
+
+
+
+
+
 # ------------------------------------------------------------------------------
 # Distillation Settings (CWD & Logit Distillation)
 # ------------------------------------------------------------------------------
 distillation:
   enabled: false
-  teacher:
-    model_type: "yolov8"
-    weights: "checkpoints/teacher_best.pt"
+  epochs: 10
+  learning_rate: 0.001
   temperature: 4.0
-  alpha: 0.5                # Weight for hard label loss vs distillation loss
-  cwd_weight: 1.0           # Weight for Channel-Wise Distillation (CWD) feature loss
-  logit_weight: 0.5         # Weight for soft logit KL-divergence loss
+  soft_target_loss_weight: 0.5 # Weight for soft logit KL-divergence loss
+  ce_loss_weight: 0.5          # Weight for ground truth CrossEntropy loss
+  alpha: 0.5                   # Balance weight
+  cwd_weight: 1.0              # Weight for Channel-Wise Distillation (CWD) feature loss
+  logit_weight: 0.5            # Weight for soft logit loss
+  teacher:
+    model_type: "mobilenet"
+    weights: "checkpoints/best.pt"
 
 # ------------------------------------------------------------------------------
 # Training Hyperparameters
