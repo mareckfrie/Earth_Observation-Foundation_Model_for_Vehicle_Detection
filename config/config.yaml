@@ -174,7 +174,7 @@ training:
     shuffle_val: false
 
   early_stopping:
-    enabled: true
+    enabled: false
     patience: 10
     monitor: "val_loss"
     mode: "min"

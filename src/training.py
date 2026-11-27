@@ -179,7 +179,7 @@ def validate_one_epoch(
     return mean_loss, metrics
 
 
-def train_model(config: Dict[str, Any]) -> Dict[str, Any]:
+def train_model_baseline(config: Dict[str, Any]) -> Dict[str, Any]:
     """Orchestrate end-to-end training driven entirely by the YAML configuration.
 
     Args:

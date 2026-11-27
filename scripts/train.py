@@ -15,7 +15,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from src.config import load_config
-from src.training import train_model
+from src.training import train_yolo, train_model_baseline
 
 
 def main() -> None:
@@ -31,7 +31,7 @@ def main() -> None:
     config = load_config(args.config)
     print(f"[Space_DP CLI] Loaded configuration from: {config.get('_config_path')}")
 
-    results = train_model(config)
+    results = train_yolo(config)
     print(f"[Space_DP CLI] Training completed successfully!")
     if "checkpoints_dir" in results:
         print(f"[Space_DP CLI] Checkpoints saved to: {results['checkpoints_dir']}")
