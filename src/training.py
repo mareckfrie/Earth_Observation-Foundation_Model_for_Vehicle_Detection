@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 import numpy as np
 import torch
 import torch.nn as nn
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, WeightedRandomSampler
 
 from src.dataset import ChipDataset, export_chips_to_yolo_format, load_local_split
 from src.models import MobileNet, YOLOv8Detector, build_model
@@ -46,10 +46,12 @@ def build_loss_function(config: Dict[str, Any], device: torch.device) -> nn.Modu
 
     if loss_cfg.get("weighted", False):
         weights = torch.ones(num_classes, device=device)
-        target_weight = float(loss_cfg.get("target_weight", 5.0))
-        if target_class in classes:
-            target_idx = classes.index(target_class)
-            weights[target_idx] = target_weight
+        target_weight = float(loss_cfg.get("target_weight", ds_cfg.get("target_weight", 7.0)))
+        chosen_classes = loss_cfg.get("target_classes") or ds_cfg.get("target_classes") or [target_class]
+        for cls_name in chosen_classes:
+            if cls_name in classes:
+                target_idx = classes.index(cls_name)
+                weights[target_idx] = target_weight
         loss_fn = nn.CrossEntropyLoss(weight=weights)
     else:
         loss_fn = nn.CrossEntropyLoss()
@@ -179,7 +181,7 @@ def validate_one_epoch(
     return mean_loss, metrics
 
 
-def train_model_baseline(config: Dict[str, Any]) -> Dict[str, Any]:
+def train_model(config: Dict[str, Any]) -> Dict[str, Any]:
     """Orchestrate end-to-end training driven entirely by the YAML configuration.
 
     Args:
@@ -229,10 +231,25 @@ def train_model_baseline(config: Dict[str, Any]) -> Dict[str, Any]:
     num_workers = int(dl_cfg.get("num_workers", 2))
     pin_memory = bool(dl_cfg.get("pin_memory", True))
 
+    sampler = None
+    shuffle_train = bool(dl_cfg.get("shuffle_train", True))
+    if dl_cfg.get("weighted_sampler", False) and len(train_dataset) > 0:
+        ds_cfg = config.get("dataset", {})
+        chosen_classes = set(ds_cfg.get("target_classes") or [ds_cfg.get("class_selected", "large-vehicle")])
+        target_w = float(ds_cfg.get("target_weight", 7.0))
+        chosen_indices = {train_dataset.class_to_idx[c] for c in chosen_classes if c in train_dataset.class_to_idx}
+        sample_weights = [
+            target_w if train_dataset.get_label(i) in chosen_indices else 1.0
+            for i in range(len(train_dataset))
+        ]
+        sampler = WeightedRandomSampler(sample_weights, num_samples=len(sample_weights), replacement=True)
+        shuffle_train = False
+
     train_loader = DataLoader(
         train_dataset,
         batch_size=batch_size,
-        shuffle=bool(dl_cfg.get("shuffle_train", True)),
+        shuffle=shuffle_train,
+        sampler=sampler,
         num_workers=num_workers,
         pin_memory=pin_memory,
     )
@@ -347,33 +364,50 @@ def train_model_baseline(config: Dict[str, Any]) -> Dict[str, Any]:
 def train_yolo(config: Dict[str, Any]) -> Dict[str, Any]:
     """Train YOLOv8 on chipped satellite imagery using YAML configuration."""
     yolo_cfg = config.get("model", {}).get("yolov8", {})
+    ds_cfg = config.get("dataset", {})
     paths_cfg = config.get("paths", {})
     dataset_root = paths_cfg.get("dataset_root", "DATASET_MIDTERM")
     yolo_export_dir = config.get("preprocessing", {}).get("yolo_export_dir", f"{dataset_root}/yolo_dataset")
 
-    # Export dataset to YOLO format if needed
+    target_classes = yolo_cfg.get("target_classes", ds_cfg.get("target_classes", ["large-vehicle", "small-vehicle"]))
+    target_class_weight = yolo_cfg.get("target_class_weight", ds_cfg.get("target_weight", 7.0))
+    imgsz = int(yolo_cfg.get("imgsz", 256))
+
+    # Export dataset to YOLO format if needed (or when weighted train.txt is missing / forced)
     data_yaml_path = Path(yolo_export_dir) / "data.yaml"
-    if not data_yaml_path.exists():
-        print(f"[Space_DP] Generating YOLOv8 dataset format at: {yolo_export_dir}")
+    train_manifest_path = Path(yolo_export_dir) / "train.txt"
+    force_export = bool(yolo_cfg.get("force_export", False))
+    if force_export or not data_yaml_path.exists() or not train_manifest_path.exists():
+        print(f"[Space_DP] Generating YOLOv8 dataset format at: {yolo_export_dir} (class weight={target_class_weight})")
         data_yaml_path = export_chips_to_yolo_format(
             dataset_root=dataset_root,
             output_dir=yolo_export_dir,
-            target_classes=yolo_cfg.get("target_classes", ["large-vehicle", "small-vehicle"]),
-            img_size=int(yolo_cfg.get("imgsz", 512)),
+            target_classes=target_classes,
+            img_size=imgsz,
+            target_class_weight=target_class_weight,
         )
 
     detector = YOLOv8Detector(
         model_name=yolo_cfg.get("model_name", "yolov8n.pt"),
         conf_threshold=float(yolo_cfg.get("conf_threshold", 0.25)),
         iou_threshold=float(yolo_cfg.get("iou_threshold", 0.45)),
+        target_classes=target_classes,
     )
 
     epochs = int(config.get("training", {}).get("epochs", 50))
     batch = int(config.get("training", {}).get("batch_size", 16))
-    imgsz = int(yolo_cfg.get("imgsz", 512))
     checkpoints_dir = paths_cfg.get("checkpoints_dir", "checkpoints")
 
-    print(f"[Space_DP] Starting YOLOv8 training ({epochs} epochs, imgsz={imgsz}, batch={batch})...")
+    # Augmentation controls from config (preserve satellite colors & avoid mosaic splitting)
+    mosaic = float(yolo_cfg.get("mosaic", 0.0))
+    hsv_h = float(yolo_cfg.get("hsv_h", 0.0))
+    hsv_s = float(yolo_cfg.get("hsv_s", 0.0))
+    hsv_v = float(yolo_cfg.get("hsv_v", 0.0))
+
+    print(
+        f"[Space_DP] Starting YOLOv8 training ({epochs} epochs, imgsz={imgsz}, batch={batch}, "
+        f"mosaic={mosaic}, class_weight={target_class_weight})..."
+    )
     results = detector.train(
         data_yaml=data_yaml_path,
         epochs=epochs,
@@ -381,5 +415,10 @@ def train_yolo(config: Dict[str, Any]) -> Dict[str, Any]:
         batch=batch,
         project=checkpoints_dir,
         name="yolov8_vehicle_run",
+        mosaic=mosaic,
+        hsv_h=hsv_h,
+        hsv_s=hsv_s,
+        hsv_v=hsv_v,
+        exist_ok=True,
     )
     return {"results": results, "data_yaml": str(data_yaml_path)}

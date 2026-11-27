@@ -12,10 +12,11 @@ import glob
 import os
 from pathlib import Path
 import re
+import struct
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
-import matplotlib as plt
+from PIL import Image
 import rasterio
 from rasterio.windows import Window
 import torch
@@ -270,6 +271,35 @@ class ChipDataset(Dataset):
 # 3. Satellite Image Chipping Pipeline
 # ==============================================================================
 
+def _to_rgb_uint8(chip: np.ndarray) -> np.ndarray:
+    """Convert a (C, H, W) raster array into an (H, W, 3) uint8 RGB array without colormaps."""
+    chip_t = np.transpose(chip, (1, 2, 0))
+    channels = chip_t.shape[2]
+    if channels == 1:
+        rgb = np.repeat(chip_t, 3, axis=2)
+    elif channels == 2:
+        rgb = np.repeat(chip_t[:, :, :1], 3, axis=2)
+    else:
+        rgb = chip_t[:, :, :3]
+    if rgb.dtype != np.uint8:
+        rgb = np.clip(rgb, 0, 255).astype(np.uint8)
+    return rgb
+
+
+def _get_image_size(img_path: Path, default_size: int = 256) -> Tuple[int, int]:
+    """Read actual (width, height) of an image file quickly via PNG header or PIL."""
+    try:
+        with open(img_path, "rb") as f:
+            head = f.read(24)
+        if head[:8] == b"\x89PNG\r\n\x1a\n" and head[12:16] == b"IHDR":
+            w, h = struct.unpack(">II", head[16:24])
+            return int(w), int(h)
+        with Image.open(img_path) as im:
+            return im.size
+    except Exception:
+        return default_size, default_size
+
+
 def chip_maker(
     png_path: Union[str, Path],
     root_dir: Union[str, Path],
@@ -277,7 +307,7 @@ def chip_maker(
     overlap: float = 0.4,
     phase: str = "training",
 ) -> None:
-    """Slice a large raster/image into smaller chips with spatial overlap.
+    """Slice a large raster/image into smaller RGB chips with spatial overlap.
 
     Args:
         png_path: Path to the high-resolution source image.
@@ -295,8 +325,8 @@ def chip_maker(
         w, h = src.width, src.height
         if w <= chip_size and h <= chip_size:
             chip = src.read()
-            chip_t = np.transpose(chip[:3, :, :], (1, 2, 0))
-            plt.imsave(outdir / f"{stem}_x0_y0.png", chip_t)
+            save_chip = _to_rgb_uint8(chip)
+            Image.fromarray(save_chip, mode="RGB").save(outdir / f"{stem}_x0_y0.png")
             return
 
         for x in range(0, w, stride):
@@ -306,16 +336,9 @@ def chip_maker(
                 window = Window(col_off=x0, row_off=y0, width=chip_size, height=chip_size)
                 chip = src.read(window=window)
 
-                chip_t = np.transpose(chip, (1, 2, 0))
-                if chip_t.shape[2] == 1:
-                    save_chip = chip_t[:, :, 0]
-                elif chip_t.shape[2] > 3:
-                    save_chip = chip_t[:, :, :3]
-                else:
-                    save_chip = chip_t
-
+                save_chip = _to_rgb_uint8(chip)
                 chip_name = f"{stem}_x{x0}_y{y0}.png"
-                plt.imsave(outdir / chip_name, save_chip)
+                Image.fromarray(save_chip, mode="RGB").save(outdir / chip_name)
 
 
 def bbox_chipping(
@@ -410,21 +433,22 @@ def export_chips_to_yolo_format(
     dataset_root: Union[str, Path],
     output_dir: Union[str, Path],
     target_classes: Optional[List[str]] = None,
-    img_size: int = 512,
+    img_size: int = 256,
+    target_class_weight: Union[float, int, Dict[str, float]] = 1.0,
 ) -> Path:
     """Convert chipped DOTA annotations into a standard YOLOv8 dataset directory.
 
-    Creates:
-        output_dir/
-            images/train, images/val
-            labels/train, labels/val
-            data.yaml
+    Reads actual pixel dimensions of each chip image so bounding boxes are
+    always normalized accurately, and writes a weighted `train.txt` manifest
+    when `target_class_weight > 1` to counter empty-chip imbalance.
 
     Args:
         dataset_root: Root directory of DOTA chips (containing training/validation).
         output_dir: Destination directory for the YOLO dataset.
         target_classes: Classes to include. Defaults to ['large-vehicle', 'small-vehicle'].
-        img_size: Chip dimension. Defaults to 512.
+        img_size: Fallback chip dimension if image header cannot be read. Defaults to 256.
+        target_class_weight: Sampling weight (repeat factor) for chips containing
+            any of the target classes, or a dict mapping class names to weights.
 
     Returns:
         Path: Path to the generated data.yaml dataset specification file.
@@ -433,6 +457,18 @@ def export_chips_to_yolo_format(
     out = Path(output_dir)
     targets = target_classes or ["large-vehicle", "small-vehicle"]
     class_map = {name: idx for idx, name in enumerate(targets)}
+
+    if isinstance(target_class_weight, dict):
+        cls_weights = {name: float(target_class_weight.get(name, 1.0)) for name in targets}
+    else:
+        w_val = float(target_class_weight)
+        cls_weights = {name: w_val for name in targets}
+
+    # Remove stale Ultralytics label caches before regenerating
+    for cache_file in out.rglob("*.cache"):
+        cache_file.unlink(missing_ok=True)
+
+    train_manifest_entries: List[str] = []
 
     for split in ["training", "validation"]:
         yolo_split = "train" if split == "training" else "val"
@@ -447,8 +483,15 @@ def export_chips_to_yolo_format(
         if not chips_dir.exists() or not labels_dir.exists():
             continue
 
-        for label_file in labels_dir.glob("*.txt"):
+        for label_file in sorted(labels_dir.glob("*.txt")):
+            src_img = chips_dir / f"{label_file.stem}.png"
+            if not src_img.exists():
+                continue
+
+            img_w, img_h = _get_image_size(src_img, default_size=img_size)
             yolo_lines = []
+            chip_weight = 1.0
+
             with open(label_file, "r", encoding="utf-8") as f:
                 for line in f:
                     parts = line.strip().split()
@@ -456,23 +499,35 @@ def export_chips_to_yolo_format(
                         cls_name = parts[8]
                         if cls_name in class_map:
                             pts = [float(x) for x in parts[:8]]
-                            xc, yc, w, h = dota_to_yolo_bbox(pts, img_w=img_size, img_h=img_size)
+                            xc, yc, w, h = dota_to_yolo_bbox(pts, img_w=img_w, img_h=img_h)
                             yolo_lines.append(f"{class_map[cls_name]} {xc:.6f} {yc:.6f} {w:.6f} {h:.6f}")
+                            chip_weight = max(chip_weight, cls_weights.get(cls_name, 1.0))
 
             # Write YOLO label file
             with open(lbl_out / label_file.name, "w", encoding="utf-8") as f:
-                f.write("\n".join(yolo_lines) + "\n")
+                f.write("\n".join(yolo_lines) + ("\n" if yolo_lines else ""))
 
-            # Symlink or link corresponding chip image
-            src_img = chips_dir / f"{label_file.stem}.png"
+            # Symlink corresponding chip image
             dest_img = img_out / src_img.name
-            if src_img.exists() and not dest_img.exists():
+            if not dest_img.exists():
                 os.symlink(src_img.resolve(), dest_img)
+
+            if yolo_split == "train":
+                repeat_count = max(1, int(round(chip_weight))) if yolo_lines else 1
+                rel_img_path = f"./images/train/{src_img.name}"
+                train_manifest_entries.extend([rel_img_path] * repeat_count)
+
+    train_ref = "images/train"
+    if train_manifest_entries:
+        train_txt_path = out / "train.txt"
+        with open(train_txt_path, "w", encoding="utf-8") as f:
+            f.write("\n".join(train_manifest_entries) + "\n")
+        train_ref = "train.txt"
 
     # Generate data.yaml for YOLOv8
     yaml_content = f"""# YOLOv8 Dataset Configuration - Space_DP Vehicles
 path: {out.resolve()}
-train: images/train
+train: {train_ref}
 val: images/val
 
 names:

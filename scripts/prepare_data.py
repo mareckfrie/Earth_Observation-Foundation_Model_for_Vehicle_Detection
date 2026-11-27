@@ -53,12 +53,16 @@ def main() -> None:
     if args.export_yolo:
         out_dir = prep_cfg.get("yolo_export_dir", f"{dataset_root}/yolo_dataset")
         print(f"[Space_DP DataPrep] Exporting DOTA chips to YOLO format at: {out_dir}")
-        target_classes = config.get("model", {}).get("yolov8", {}).get("target_classes", ["large-vehicle", "small-vehicle"])
+        yolo_cfg = config.get("model", {}).get("yolov8", {})
+        ds_cfg = config.get("dataset", {})
+        target_classes = yolo_cfg.get("target_classes", ds_cfg.get("target_classes", ["large-vehicle", "small-vehicle"]))
+        target_class_weight = yolo_cfg.get("target_class_weight", ds_cfg.get("target_weight", 7.0))
         data_yaml = export_chips_to_yolo_format(
             dataset_root=dataset_root,
             output_dir=out_dir,
             target_classes=target_classes,
             img_size=chip_size,
+            target_class_weight=target_class_weight,
         )
         print(f"[Space_DP DataPrep] Generated YOLO dataset configuration at: {data_yaml}")
         return

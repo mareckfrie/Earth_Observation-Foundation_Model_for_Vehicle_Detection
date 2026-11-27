@@ -15,11 +15,11 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from src.config import load_config
-from src.training import train_yolo, train_model_baseline
+from src.training import train_model, train_yolo
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Space_DP Model Training Script")
+    parser = argparse.ArgumentParser(description="Space_DP Yolo Training Script")
     parser.add_argument(
         "--config",
         type=str,

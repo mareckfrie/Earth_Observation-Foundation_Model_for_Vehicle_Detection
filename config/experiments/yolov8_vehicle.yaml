@@ -17,10 +17,11 @@ paths:
   logs_dir: "logs/yolov8_vehicles"
 
 dataset:
-  tensor_size: [512, 512]
+  tensor_size: [256, 256]
   target_classes:
     - "large-vehicle"
     - "small-vehicle"
+  target_weight: 7.0
   class_mapping:
     0: "large-vehicle"
     1: "small-vehicle"
@@ -30,9 +31,17 @@ model:
   yolov8:
     model_name: "yolov8n.pt"   # Pretrained nano backbone for edge/Jetson target
     task: "detect"
-    imgsz: 512
+    imgsz: 256
     conf_threshold: 0.25
     iou_threshold: 0.45
+    target_classes:
+      - "large-vehicle"
+      - "small-vehicle"
+    target_class_weight: 7.0
+    mosaic: 0.0
+    hsv_h: 0.0
+    hsv_s: 0.0
+    hsv_v: 0.0
 
 training:
   epochs: 50

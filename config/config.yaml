@@ -52,9 +52,9 @@ paths:
 # Data Preprocessing & Chipping Parameters
 # ------------------------------------------------------------------------------
 preprocessing:
-  chip_size: 512            # Original slice dimension
+  chip_size: 256            # Chip dimensions matching DATASET_MIDTERM chips
   overlap: 0.4              # 40% overlap between adjacent chips
-  stride: 307               # Computed: int(chip_size * (1 - overlap))
+  stride: 153               # Computed: int(chip_size * (1 - overlap))
   bbox_chip_size: 256
   pattern: "_x(-?\\d+)_y(-?\\d+)"
   yolo_export_dir: "DATASET_MIDTERM/yolo_dataset"
@@ -67,9 +67,12 @@ dataset:
   in_channels: 3            # RGB channels (first 3 channels of GeoTIFF/PNG)
   normalization_factor: 255.0
 
-  # Target class for single-class detection / binary weighting
+  # Target class(es) for detection / weighting
   class_selected: "large-vehicle"
-  target_weight: 5.0        # Ponderation weight for cross-entropy loss
+  target_classes:
+    - "large-vehicle"
+    - "small-vehicle"
+  target_weight: 7.0        # Weight applied to chosen class(es) (loss & sampling)
 
   # DOTA-v1.5 Class Vocabulary (15 original classes + background)
   num_classes: 16
@@ -111,12 +114,17 @@ model:
   yolov8:
     model_name: "yolov8n.pt"  # "yolov8n.pt", "yolov8s.pt", or path to custom weights
     task: "detect"
-    imgsz: 512
+    imgsz: 256                # Native chip resolution (256x256)
     conf_threshold: 0.25
     iou_threshold: 0.45
     target_classes:
       - "large-vehicle"
       - "small-vehicle"
+    target_class_weight: 7.0  # Sampling weight for chips containing chosen classes
+    mosaic: 0.0               # Disable 4-chip mosaic so chips stay intact
+    hsv_h: 0.0                # Keep original satellite hue
+    hsv_s: 0.0                # Keep original satellite saturation
+    hsv_v: 0.0                # Keep original satellite brightness
     yolo_data_yaml: "config/experiments/dota_yolo.yaml"
 
   ViT_teacher:
@@ -165,13 +173,17 @@ training:
     name: "CrossEntropyLoss"
     weighted: true
     target_class: "large-vehicle"
-    target_weight: 5.0
+    target_classes:
+      - "large-vehicle"
+      - "small-vehicle"
+    target_weight: 7.0
 
   dataloader:
     num_workers: 2
     pin_memory: true
     shuffle_train: true
     shuffle_val: false
+    weighted_sampler: false
 
   early_stopping:
     enabled: false
