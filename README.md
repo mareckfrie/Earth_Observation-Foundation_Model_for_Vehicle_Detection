@@ -1,13 +1,28 @@
 # Space_DP: Satellite Vehicle Detection & Distillation Pipeline
 
-A modular Python package for vehicle and large-vehicle detection in satellite Earth observation imagery (DOTA-v1.5 and Sentinel-1 SAR), featuring:
+ This is a modular Python package for vehicle and large-vehicle detection in satellite Earth observation imagery (DOTA-v1.5 and Sentinel-1 SAR), featuring:
 - **MobileNet**: Ultra-lightweight separable CNN baseline designed for edge deployment on NVIDIA Jetson.
 - **YOLOv8**: State-of-the-art detector for vehicle object detection (`large-vehicle` and `small-vehicle`).
 - **Knowledge Distillation**: Channel-Wise Distillation (CWD) and logit distillation losses to transfer representations from foundation models to compact edge models.
 - **Scene-Level Splitting & Slicing**: Geospatial chipping with strict scene-level partitioning to prevent spatial data leakage.
 
 ---
+# Project review
+## 1.Mission & Aim
+2026 has seen the first Foundation model running in space with a compressed version of Prithvi-EO-2.0  onto Thales Alenia Space’s IMAGIN-e payload to test onboard inference across Earth observation tasks like flood, wildfire, landslide, and cloud detection. 
+With this project, we wanted to provide a foundation model-based solution for vehicle detection. We believe that transformers bring significant value by their understanding of context, which is crucial for use-cases that imply human behavior. 
 
+Therefore, we will explore a vehicle detection use-case: vehicle detection for economic prediction.
+
+---
+## 2.Data contract
+
+
+## 3.Model
+
+
+---
+# How to use this repo?
 ## 1. Installation
 
 Clone the repository and install it in editable mode inside your conda or virtual environment:
