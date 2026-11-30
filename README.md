@@ -16,10 +16,15 @@ Therefore, we will explore a vehicle detection use-case: vehicle detection for e
 
 ---
 ## 2.Data contract
-
+This data contract defines the schema, preprocessing rules, quality thresholds, and usage policies for combining DOTA (pre-training) and xView (domain adaptation / fine-tuning) to train a robust truck detection model on satellite imagery.
+- Stage 1 (Pre-training — DOTA): Used to initialize visual feature representations on aerial/satellite perspectives and establish baseline vehicle localization.
+- Stage 2 (Fine-tuning — xView): Used to adapt the model to pure satellite sensor characteristics (0.3 m GSD WorldView-3), refine class granularity, and align output geometry to Horizontal Bounding Boxes (HBB).
+---
 
 ## 3.Model
-
+This study will compare 2 model architectures, with the final aim to make it run on a NVIDIA Jeston and measure the deployment.
+- CNN distilled from Yolo:
+- ViT distilled from a foundatin model:
 
 ---
 # How to use this repo?
