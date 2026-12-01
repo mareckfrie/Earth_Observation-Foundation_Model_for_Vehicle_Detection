@@ -30,6 +30,7 @@ model:
   type: "yolov8"
   yolov8:
     model_name: "yolov8n.pt"   # Pretrained nano backbone for edge/Jetson target
+    run_name: "yolov8_vehicle_run_v2"
     task: "detect"
     imgsz: 256
     conf_threshold: 0.25
@@ -39,16 +40,21 @@ model:
       - "small-vehicle"
     target_class_weight: 7.0
     mosaic: 0.0
+    flipud: 0.5
     hsv_h: 0.0
     hsv_s: 0.0
     hsv_v: 0.0
 
 training:
-  epochs: 50
+  epochs: 15
   batch_size: 16
-  learning_rate: 0.01
+  learning_rate: 0.001
   optimizer:
-    name: "auto"
+    name: "AdamW"
+    weight_decay: 0.0005
+  early_stopping:
+    enabled: true
+    patience: 6
   dataloader:
     num_workers: 4
     pin_memory: true

@@ -162,29 +162,60 @@ def distill_model(
     num_classes = int(ds_cfg.get("num_classes", len(classes) if classes else 16))
 
     # 2. Setup Student
+    mb_cfg = config.get("model", {}).get("mobilenet", {})
+    in_channels = int(mb_cfg.get("in_channels", ds_cfg.get("in_channels", 3)))
+    dropout = float(mb_cfg.get("dropout", 0.3))
+    root = Path(config.get("_project_root", "."))
+
     if student is None:
-        student = MobileNet(num_classes=num_classes)
+        student = MobileNet(num_classes=num_classes, in_channels=in_channels, dropout=dropout)
+        student_weights = dist_cfg.get("student", {}).get("weights")
+        if student_weights:
+            s_path = Path(student_weights)
+            if not s_path.is_absolute():
+                s_path = root / s_path
+            if s_path.is_file():
+                state = torch.load(s_path, map_location=device, weights_only=True)
+                student.load_state_dict(state.get("model_state_dict", state))
+                print(f"[Distill] Poids initiaux du Student chargés depuis: {s_path}")
     student = student.to(device)
 
     # 3. Setup Teacher
     if teacher is None:
-        teacher = MobileNet(num_classes=num_classes)
-        teacher_path = dist_cfg.get("teacher", {}).get("weights") or "checkpoints/best.pt"
-        if Path(teacher_path).is_file():
+        teacher = MobileNet(num_classes=num_classes, in_channels=in_channels, dropout=dropout)
+        teacher_weights = dist_cfg.get("teacher", {}).get("weights") or "checkpoints/best.pt"
+        teacher_path = Path(teacher_weights)
+        if not teacher_path.is_absolute():
+            teacher_path = root / teacher_path
+        if teacher_path.is_file():
             state = torch.load(teacher_path, map_location=device, weights_only=True)
             teacher.load_state_dict(state.get("model_state_dict", state))
             print(f"[Distill] Poids du Teacher chargés depuis: {teacher_path}")
         else:
-            print("[Distill] Aucun checkpoint teacher trouvé, utilisation de MobileNet initialisé.")
+            print(f"[Distill] Aucun checkpoint teacher trouvé ({teacher_path}), utilisation de MobileNet initialisé.")
     teacher = teacher.to(device)
 
     # 4. DataLoader
     if train_loader is None:
         dataset_root = paths_cfg.get("dataset_root", "DATASET_MIDTERM")
-        x_train, y_train = load_local_split(dataset_root, sequence_name="training")
+        train_split = paths_cfg.get("splits", {}).get("train", {})
+        seq_name = train_split.get("sequence_name", "training")
+        img_type = train_split.get("img_type", "Chips")
+        lbl_type = train_split.get("label_type", "Chips_label_")
+        x_train, y_train = load_local_split(dataset_root, sequence_name=seq_name, type_img=img_type, type_label=lbl_type)
         train_dataset = ChipDataset(x_train, y_train, config=config)
+        dl_cfg = train_cfg.get("dataloader", {})
         batch_size = int(train_cfg.get("batch_size", 16))
-        train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True, num_workers=2, pin_memory=True)
+        num_workers = int(dl_cfg.get("num_workers", 2))
+        pin_memory = bool(dl_cfg.get("pin_memory", True))
+        shuffle_train = bool(dl_cfg.get("shuffle_train", True))
+        train_loader = DataLoader(
+            train_dataset,
+            batch_size=batch_size,
+            shuffle=shuffle_train,
+            num_workers=num_workers,
+            pin_memory=pin_memory,
+        )
 
     print(f"[Distill] Démarrage distillation ({epochs} epochs, T={t_temp}, lr={lr})...")
 
@@ -205,7 +236,8 @@ def distill_model(
     # 6. Save distilled student checkpoint
     checkpoints_dir = Path(paths_cfg.get("checkpoints_dir", "checkpoints"))
     checkpoints_dir.mkdir(parents=True, exist_ok=True)
-    save_path = checkpoints_dir / "student_distilled.pt"
+    save_filename = str(dist_cfg.get("save_filename", "student_distilled.pt"))
+    save_path = checkpoints_dir / save_filename
     torch.save({
         "model_state_dict": student.state_dict(),
         "config": config,

@@ -52,10 +52,10 @@ paths:
 # Data Preprocessing & Chipping Parameters
 # ------------------------------------------------------------------------------
 preprocessing:
-  chip_size: 256            # Chip dimensions matching DATASET_MIDTERM chips
+  chip_size: 512            # Chip dimensions matching DATASET_MIDTERM chips
   overlap: 0.4              # 40% overlap between adjacent chips
   stride: 153               # Computed: int(chip_size * (1 - overlap))
-  bbox_chip_size: 256
+  bbox_chip_size: 512
   pattern: "_x(-?\\d+)_y(-?\\d+)"
   yolo_export_dir: "DATASET_MIDTERM/yolo_dataset"
 
@@ -63,7 +63,7 @@ preprocessing:
 # Dataset & DataLoader Parameters
 # ------------------------------------------------------------------------------
 dataset:
-  tensor_size: [256, 256]   # [height, width] fed into MobileNet (padded/resized)
+  tensor_size: [512, 512]   # [height, width] fed into MobileNet (padded/resized)
   in_channels: 3            # RGB channels (first 3 channels of GeoTIFF/PNG)
   normalization_factor: 255.0
 
@@ -113,8 +113,9 @@ model:
 
   yolov8:
     model_name: "yolov8n.pt"  # "yolov8n.pt", "yolov8s.pt", or path to custom weights
+    run_name: "yolov8_vehicle_run_v2"  # Output subfolder under checkpoints_dir
     task: "detect"
-    imgsz: 256                # Native chip resolution (256x256)
+    imgsz: 512                # Training resolution
     conf_threshold: 0.25
     iou_threshold: 0.45
     target_classes:
@@ -122,6 +123,7 @@ model:
       - "small-vehicle"
     target_class_weight: 7.0  # Sampling weight for chips containing chosen classes
     mosaic: 0.0               # Disable 4-chip mosaic so chips stay intact
+    flipud: 0.5               # Vertical flip augmentation (valid for nadir satellite imagery)
     hsv_h: 0.0                # Keep original satellite hue
     hsv_s: 0.0                # Keep original satellite saturation
     hsv_v: 0.0                # Keep original satellite brightness
@@ -150,24 +152,30 @@ distillation:
   alpha: 0.5                   # Balance weight
   cwd_weight: 1.0              # Weight for Channel-Wise Distillation (CWD) feature loss
   logit_weight: 0.5            # Weight for soft logit loss
+  save_filename: "student_distilled.pt"
   teacher:
     model_type: "mobilenet"
+    name: "Teacher"
     weights: "checkpoints/best.pt"
+  student:
+    model_type: "mobilenet"
+    name: "Student Distillé"
+    weights: null
 
 # ------------------------------------------------------------------------------
 # Training Hyperparameters
 # ------------------------------------------------------------------------------
 training:
-  epochs: 30
-  batch_size: 4
+  epochs: 15
+  batch_size: 16
   learning_rate: 0.001       # 1e-3
 
   optimizer:
-    name: "Adam"
+    name: "AdamW"
     lr: 0.001
     betas: [0.9, 0.999]
     eps: 1.0e-08
-    weight_decay: 0.0
+    weight_decay: 0.0005
 
   loss:
     name: "CrossEntropyLoss"
@@ -186,8 +194,8 @@ training:
     weighted_sampler: false
 
   early_stopping:
-    enabled: false
-    patience: 10
+    enabled: true
+    patience: 6
     monitor: "val_loss"
     mode: "min"
 

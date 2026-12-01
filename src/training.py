@@ -394,31 +394,47 @@ def train_yolo(config: Dict[str, Any]) -> Dict[str, Any]:
         target_classes=target_classes,
     )
 
-    epochs = int(config.get("training", {}).get("epochs", 50))
-    batch = int(config.get("training", {}).get("batch_size", 16))
+    train_cfg = config.get("training", {})
+    opt_cfg = train_cfg.get("optimizer", {})
+    early_cfg = train_cfg.get("early_stopping", {})
+
+    epochs = int(train_cfg.get("epochs", 50))
+    batch = int(train_cfg.get("batch_size", 16))
+    lr0 = float(opt_cfg.get("lr", train_cfg.get("learning_rate", 0.001)))
+    optimizer_name = str(opt_cfg.get("name", "AdamW"))
+    weight_decay = float(opt_cfg.get("weight_decay", 0.0005))
+    patience = int(early_cfg.get("patience", 6)) if early_cfg.get("enabled", True) else 0
     checkpoints_dir = paths_cfg.get("checkpoints_dir", "checkpoints")
+    run_name = str(yolo_cfg.get("run_name", "yolov8_vehicle_run_v2"))
 
     # Augmentation controls from config (preserve satellite colors & avoid mosaic splitting)
     mosaic = float(yolo_cfg.get("mosaic", 0.0))
+    flipud = float(yolo_cfg.get("flipud", 0.0))
     hsv_h = float(yolo_cfg.get("hsv_h", 0.0))
     hsv_s = float(yolo_cfg.get("hsv_s", 0.0))
     hsv_v = float(yolo_cfg.get("hsv_v", 0.0))
 
     print(
         f"[Space_DP] Starting YOLOv8 training ({epochs} epochs, imgsz={imgsz}, batch={batch}, "
-        f"mosaic={mosaic}, class_weight={target_class_weight})..."
+        f"optimizer={optimizer_name}, lr0={lr0}, flipud={flipud}, mosaic={mosaic}, "
+        f"class_weight={target_class_weight}, run={run_name})..."
     )
     results = detector.train(
         data_yaml=data_yaml_path,
         epochs=epochs,
         imgsz=imgsz,
         batch=batch,
+        optimizer=optimizer_name,
+        lr0=lr0,
+        weight_decay=weight_decay,
+        patience=patience,
         project=checkpoints_dir,
-        name="yolov8_vehicle_run",
+        name=run_name,
         mosaic=mosaic,
+        flipud=flipud,
         hsv_h=hsv_h,
         hsv_s=hsv_s,
         hsv_v=hsv_v,
         exist_ok=True,
     )
-    return {"results": results, "data_yaml": str(data_yaml_path)}
+    return {"results": results, "data_yaml": str(data_yaml_path), "checkpoints_dir": f"{checkpoints_dir}/{run_name}"}
