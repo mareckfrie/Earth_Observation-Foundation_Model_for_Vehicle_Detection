@@ -25,7 +25,9 @@ This data contract defines the schema, preprocessing rules, quality thresholds, 
 This study will compare 2 model architectures, with the final aim to make it run on a NVIDIA Jeston and measure the deployment.
 - CNN distilled from Yolo:
 - ViT distilled from a foundatin model:
-![Training batch](checkpoints/yolo_vehicle_run_v2/train_batch1.jpg)
+
+![Training batch](checkpoints/yolov8_vehicle_run_v2/train_batch1.jpg)
+
 ---
 # How to use this repo?
 ## 1. Installation
