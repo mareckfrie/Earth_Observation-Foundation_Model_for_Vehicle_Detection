@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 import torch
 import torch.nn as nn
+import timm
 
 
 # ==============================================================================
@@ -271,3 +272,31 @@ def build_model(config: Dict[str, Any], device: Optional[torch.device] = None) -
         VS_cfg = model_cfg.get("ViT_Student", {})
 
     raise ValueError(f"Unknown model type in config: {model_type}")
+
+
+# ==============================================================================
+# 3. Build DINO
+# ==============================================================================
+
+def build_Dino(config:Dict[str,Any],device: Optional[torch.device] = None):
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    # Get Dino configuration
+    dino_config = config.get("model", {}.get("Dino",{}))
+    weight_path = dino_config.get("path_dino","chekpoint0029_4scale_swin")
+
+    # Load architecture
+    model = torch.hub.load("facebookresearch/dinov2", "dinov2_vitb14", pretrained=False)
+
+    # Load weights
+    ckpt = torch.laod(weight_path)
+    sd = ckpt.get("model", ckpt.get("state_dict", ckpt)) if isinstance(ckpt, dict) else ckpt
+
+    # Backbone
+    backbone = timm.create_model(
+    "swin_large_patch4_window12_384",  # à ajuster selon ton checkpoint
+    pretrained=False,
+    features_only=True,
+
+    
+)

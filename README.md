@@ -1,8 +1,8 @@
 # Space_DP: Satellite Vehicle Detection & Distillation Pipeline
 
  This is a modular Python package for vehicle and large-vehicle detection in satellite Earth observation imagery (DOTA-v1.5 and Sentinel-1 SAR), featuring:
-- **MobileNet**: Ultra-lightweight separable CNN baseline designed for edge deployment on NVIDIA Jetson.
 - **YOLOv8**: State-of-the-art detector for vehicle object detection (`large-vehicle` and `small-vehicle`).
+- **Dino-4scale**:(DETR with Improved deNoising anchOr boxes), a state-of-the-art end-to-end foundation modelobject detector.
 - **Knowledge Distillation**: Channel-Wise Distillation (CWD) and logit distillation losses to transfer representations from foundation models to compact edge models.
 - **Scene-Level Splitting & Slicing**: Geospatial chipping with strict scene-level partitioning to prevent spatial data leakage.
 
@@ -18,15 +18,50 @@ Therefore, we will explore a vehicle detection use-case: vehicle detection for e
 ## 2.Data contract
 This data contract defines the schema, preprocessing rules, quality thresholds, and usage policies for combining DOTA (pre-training) and xView (domain adaptation / fine-tuning) to train a robust truck detection model on satellite imagery.
 - Stage 1 (Pre-training — DOTA): Used to initialize visual feature representations on aerial/satellite perspectives and establish baseline vehicle localization.
+
+![DOTA-v1.5 training batch](checkpoints/yolov8_vehicle_run_v2/train_batch1.jpg)
+
 - Stage 2 (Fine-tuning — xView): Used to adapt the model to pure satellite sensor characteristics (0.3 m GSD WorldView-3), refine class granularity, and align output geometry to Horizontal Bounding Boxes (HBB).
 ---
 
-## 3.Model
-This study will compare 2 model architectures, with the final aim to make it run on a NVIDIA Jeston and measure the deployment.
-- CNN distilled from Yolo:
-- ViT distilled from a foundatin model:
+## 3.Distillation Pipeline
+This study will compare 2 model architectures, with the final aim to make it run on a NVIDIA Jetson and measure the deployment.
+### Teachers
+- Yolov8: Yolov8 is a widely used CNN architecture built for object detection with bounded boxes. Trained on DOTA-v1.5 and fine-tuned on Xview we obtained the following results:
+![YOLOv8 training results](checkpoints/yolov8_vehicle_run_v2/results.png)
 
-![Training batch](checkpoints/yolov8_vehicle_run_v2/train_batch1.jpg)
+- Dino-4scale: we use the 4scale version with a Swin-L backbone
+
+
+
+
+
+
+## 4.Benchmark on Nvidia Jetson
+Next!
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 ---
 # How to use this repo?

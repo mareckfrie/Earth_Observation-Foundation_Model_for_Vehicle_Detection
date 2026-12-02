@@ -129,7 +129,9 @@ model:
     hsv_v: 0.0                # Keep original satellite brightness
     yolo_data_yaml: "config/experiments/dota_yolo.yaml"
 
-  ViT_teacher:
+  Dino:
+    path_dino: "chekpoint0029_4scale_swin"
+    
 
 
   ViTstudent: 
