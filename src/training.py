@@ -1,88 +1,87 @@
-"""Training and validation engines for MobileNet and YOLOv8 models.
+"""Separated training engines for YOLOv8, MobileNet, and ViT on Kaggle xView (640x640, single `vehicle` class)."""
 
-All hyperparameters, loss weights, early stopping, and directory paths
-are dynamically parameterized by config.yaml.
-"""
-
-from datetime import datetime
+import hashlib
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
-import numpy as np
+import shutil
+import tempfile
+from typing import Any, Dict, List, Optional, Tuple
+import warnings
+
+from rasterio.errors import NotGeoreferencedWarning
 import torch
 import torch.nn as nn
-from torch.utils.data import DataLoader, WeightedRandomSampler
+from torch.utils.data import DataLoader
+import yaml
 
-from src.dataset import ChipDataset, export_chips_to_yolo_format, load_local_split
-from src.models import MobileNet, YOLOv8Detector, build_model
+from src.config import load_config
+from src.dataset import (
+    XViewVehicleDataset,
+    get_xview_vehicle_ids,
+    load_xview_split,
+    resolve_xview_image_path,
+    resolve_xview_root,
+)
+from src.distillation import evaluate_model
+from src.models import YOLOv8Detector, build_model
 from src.utils import (
+    compute_balanced_class_weights,
     compute_classification_metrics,
+    create_run_dir,
     get_device,
     plot_training_history,
     save_checkpoint,
     seed_everything,
 )
-import warnings
-from rasterio.errors import NotGeoreferencedWarning
 
 warnings.filterwarnings("ignore", category=NotGeoreferencedWarning)
 
-def build_loss_function(config: Dict[str, Any], device: torch.device) -> nn.Module:
-    """Build loss function with optional class weighting from config.
 
-    Args:
-        config: Project configuration dictionary.
-        device: Active PyTorch compute device.
+# ==============================================================================
+# Shared Helpers (xView 640x640 DataLoaders + Simple Classification Loop)
+# ==============================================================================
 
-    Returns:
-        nn.Module: Configured CrossEntropyLoss module.
-    """
-    train_cfg = config.get("training", {})
-    loss_cfg = train_cfg.get("loss", {})
-    ds_cfg = config.get("dataset", {})
-
-    num_classes = ds_cfg.get("num_classes", 16)
-    target_class = ds_cfg.get("class_selected", "large-vehicle")
-    classes = ds_cfg.get("classes", [])
-
-    if loss_cfg.get("weighted", False):
-        weights = torch.ones(num_classes, device=device)
-        target_weight = float(loss_cfg.get("target_weight", ds_cfg.get("target_weight", 7.0)))
-        chosen_classes = loss_cfg.get("target_classes") or ds_cfg.get("target_classes") or [target_class]
-        for cls_name in chosen_classes:
-            if cls_name in classes:
-                target_idx = classes.index(cls_name)
-                weights[target_idx] = target_weight
-        loss_fn = nn.CrossEntropyLoss(weight=weights)
-    else:
-        loss_fn = nn.CrossEntropyLoss()
-
-    return loss_fn
+def _get_xview_config(config: Dict[str, Any], data_config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    if data_config is not None:
+        return data_config
+    yaml_path = config.get("xview", {}).get("data_yaml") or config.get("model", {}).get("yolov8", {}).get("yolo_data_yaml", "config/xview_yolo.yaml")
+    return load_config(yaml_path)
 
 
-def build_optimizer(model: nn.Module, config: Dict[str, Any]) -> torch.optim.Optimizer:
-    """Instantiate optimizer specified by configuration.
+def _make_xview_loaders(
+    config: Dict[str, Any],
+    data_config: Dict[str, Any],
+    img_size: int,
+    batch_size: int,
+    num_workers: int = 2,
+    pin_memory: bool = True,
+    max_samples: Optional[int] = None,
+) -> Tuple[DataLoader, DataLoader, List[int]]:
+    root = config.get("_project_root")
+    train_paths, train_labels = load_xview_split(data_config, "train", project_root=root, max_samples=max_samples)
+    val_paths, val_labels = load_xview_split(data_config, "val", project_root=root, max_samples=max_samples)
 
-    Args:
-        model: PyTorch model whose parameters are to be optimized.
-        config: Project configuration dictionary.
+    train_pos = sum(train_labels)
+    val_pos = sum(val_labels)
+    print(
+        f"[xView] Train: {len(train_paths)} imgs ({train_pos} vehicles, {train_pos / max(1, len(train_paths)):.1%}) | "
+        f"Val: {len(val_paths)} imgs ({val_pos} vehicles, {val_pos / max(1, len(val_paths)):.1%}) | chip={img_size}x{img_size}"
+    )
 
-    Returns:
-        torch.optim.Optimizer: Configured optimizer instance.
-    """
-    opt_cfg = config.get("training", {}).get("optimizer", {})
-    name = opt_cfg.get("name", "Adam").lower()
-    lr = float(config.get("training", {}).get("learning_rate", 1e-3))
-    weight_decay = float(opt_cfg.get("weight_decay", 0.0))
-
-    if name == "adam":
-        betas = tuple(opt_cfg.get("betas", [0.9, 0.999]))
-        eps = float(opt_cfg.get("eps", 1e-8))
-        return torch.optim.Adam(model.parameters(), lr=lr, betas=betas, eps=eps, weight_decay=weight_decay)
-    elif name == "sgd":
-        momentum = float(opt_cfg.get("momentum", 0.9))
-        return torch.optim.SGD(model.parameters(), lr=lr, momentum=momentum, weight_decay=weight_decay)
-    else:
-        return torch.optim.Adam(model.parameters(), lr=lr, weight_decay=weight_decay)
+    train_loader = DataLoader(
+        XViewVehicleDataset(train_paths, train_labels, img_size=img_size),
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=num_workers,
+        pin_memory=pin_memory,
+    )
+    val_loader = DataLoader(
+        XViewVehicleDataset(val_paths, val_labels, img_size=img_size),
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        pin_memory=pin_memory,
+    )
+    return train_loader, val_loader, train_labels
 
 
 def train_one_epoch(
@@ -91,29 +90,15 @@ def train_one_epoch(
     loss_fn: nn.Module,
     optimizer: torch.optim.Optimizer,
     device: torch.device,
-    target_class_idx: int,
+    target_class_idx: int = 1,
 ) -> Tuple[float, Dict[str, float]]:
-    """Execute one full training epoch.
-
-    Args:
-        model: PyTorch model.
-        dataloader: Training DataLoader.
-        loss_fn: Loss function module.
-        optimizer: Optimizer instance.
-        device: Active PyTorch compute device.
-        target_class_idx: Integer index of target detection class.
-
-    Returns:
-        Tuple[float, Dict[str, float]]: (mean_epoch_loss, metrics_dict).
-    """
+    """Run one training epoch and return (mean_loss, metrics)."""
     model.train()
     total_loss = 0.0
     all_preds, all_targets = [], []
 
     for x_batch, y_batch in dataloader:
-        x_batch = x_batch.to(device)
-        y_batch = y_batch.to(device)
-
+        x_batch, y_batch = x_batch.to(device), y_batch.to(device)
         optimizer.zero_grad()
         output = model(x_batch)
         loss = loss_fn(output, y_batch)
@@ -121,320 +106,376 @@ def train_one_epoch(
         optimizer.step()
 
         total_loss += loss.item() * x_batch.size(0)
-        preds = output.argmax(dim=1)
-        all_preds.append(preds.detach().cpu())
+        all_preds.append(output.argmax(dim=1).detach().cpu())
         all_targets.append(y_batch.detach().cpu())
 
     n_samples = len(dataloader.dataset)
     mean_loss = total_loss / n_samples if n_samples > 0 else 0.0
-
     cat_preds = torch.cat(all_preds, dim=0) if all_preds else torch.empty(0)
     cat_targets = torch.cat(all_targets, dim=0) if all_targets else torch.empty(0)
-    metrics = compute_classification_metrics(cat_preds, cat_targets, target_class_idx)
-
-    return mean_loss, metrics
+    return mean_loss, compute_classification_metrics(cat_preds, cat_targets, target_class_idx)
 
 
-def validate_one_epoch(
+def _run_classification_loop(
     model: nn.Module,
-    dataloader: DataLoader,
+    train_loader: DataLoader,
+    val_loader: DataLoader,
     loss_fn: nn.Module,
+    optimizer: torch.optim.Optimizer,
     device: torch.device,
-    target_class_idx: int,
-) -> Tuple[float, Dict[str, float]]:
-    """Execute validation over the dataloader without gradients.
-
-    Args:
-        model: PyTorch model.
-        dataloader: Validation DataLoader.
-        loss_fn: Loss function module.
-        device: Active compute device.
-        target_class_idx: Integer index of target detection class.
-
-    Returns:
-        Tuple[float, Dict[str, float]]: (mean_val_loss, val_metrics_dict).
-    """
-    model.eval()
-    total_loss = 0.0
-    all_preds, all_targets = [], []
-
-    with torch.no_grad():
-        for x_batch, y_batch in dataloader:
-            x_batch = x_batch.to(device)
-            y_batch = y_batch.to(device)
-
-            output = model(x_batch)
-            loss = loss_fn(output, y_batch)
-
-            total_loss += loss.item() * x_batch.size(0)
-            preds = output.argmax(dim=1)
-            all_preds.append(preds.cpu())
-            all_targets.append(y_batch.cpu())
-
-    n_samples = len(dataloader.dataset)
-    mean_loss = total_loss / n_samples if n_samples > 0 else 0.0
-
-    cat_preds = torch.cat(all_preds, dim=0) if all_preds else torch.empty(0)
-    cat_targets = torch.cat(all_targets, dim=0) if all_targets else torch.empty(0)
-    metrics = compute_classification_metrics(cat_preds, cat_targets, target_class_idx)
-
-    return mean_loss, metrics
-
-
-def train_model(config: Dict[str, Any]) -> Dict[str, Any]:
-    """Orchestrate end-to-end training driven entirely by the YAML configuration.
-
-    Args:
-        config: Complete configuration dictionary from load_config().
-
-    Returns:
-        Dict[str, Any]: Summary containing training history, best metrics, and paths.
-    """
-    # 1. Seeding and device
-    seed = int(config.get("system", {}).get("seed", 42))
-    seed_everything(seed)
-    device = get_device(config.get("system", {}).get("device", "cuda"))
-    print(f"[Space_DP] Using compute device: {device}")
-
-    # Check model selection
-    model_type = config.get("model", {}).get("type", "mobilenet").lower()
-    if model_type in ("yolov8", "yolo"):
-        return train_yolo(config)
-
-    # 2. Paths and Directories
-    paths_cfg = config.get("paths", {})
-    dataset_root = paths_cfg.get("dataset_root", "DATASET_MIDTERM")
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    checkpoints_dir = Path(paths_cfg.get("checkpoints_dir", "checkpoints")) / f"run_{timestamp}"
-    checkpoints_dir.mkdir(parents=True, exist_ok=True)
-    outputs_dir = Path(paths_cfg.get("outputs_dir", "outputs"))
-    outputs_dir.mkdir(parents=True, exist_ok=True)
-
-    # 3. Data Loading
-    splits_cfg = paths_cfg.get("splits", {})
-    train_split_name = splits_cfg.get("train", {}).get("sequence_name", "training")
-    val_split_name = splits_cfg.get("val", {}).get("sequence_name", "validation")
-    img_type = splits_cfg.get("train", {}).get("img_type", "Chips")
-    lbl_type = splits_cfg.get("train", {}).get("label_type", "Chips_label_")
-
-    x_train, y_train = load_local_split(dataset_root, train_split_name, type_img=img_type, type_label=lbl_type)
-    x_val, y_val = load_local_split(dataset_root, val_split_name, type_img=img_type, type_label=lbl_type)
-
-    print(f"[Space_DP] Dataset root: {dataset_root}")
-    print(f"[Space_DP] Loaded {len(x_train):,} training chips | {len(x_val):,} validation chips")
-
-    train_dataset = ChipDataset(x_train, y_train, config=config)
-    val_dataset = ChipDataset(x_val, y_val, config=config) if len(x_val) > 0 else None
-
-    dl_cfg = config.get("training", {}).get("dataloader", {})
-    batch_size = int(config.get("training", {}).get("batch_size", 16))
-    num_workers = int(dl_cfg.get("num_workers", 2))
-    pin_memory = bool(dl_cfg.get("pin_memory", True))
-
-    sampler = None
-    shuffle_train = bool(dl_cfg.get("shuffle_train", True))
-    if dl_cfg.get("weighted_sampler", False) and len(train_dataset) > 0:
-        ds_cfg = config.get("dataset", {})
-        chosen_classes = set(ds_cfg.get("target_classes") or [ds_cfg.get("class_selected", "large-vehicle")])
-        target_w = float(ds_cfg.get("target_weight", 7.0))
-        chosen_indices = {train_dataset.class_to_idx[c] for c in chosen_classes if c in train_dataset.class_to_idx}
-        sample_weights = [
-            target_w if train_dataset.get_label(i) in chosen_indices else 1.0
-            for i in range(len(train_dataset))
-        ]
-        sampler = WeightedRandomSampler(sample_weights, num_samples=len(sample_weights), replacement=True)
-        shuffle_train = False
-
-    train_loader = DataLoader(
-        train_dataset,
-        batch_size=batch_size,
-        shuffle=shuffle_train,
-        sampler=sampler,
-        num_workers=num_workers,
-        pin_memory=pin_memory,
-    )
-    val_loader = (
-        DataLoader(
-            val_dataset,
-            batch_size=batch_size,
-            shuffle=False,
-            num_workers=num_workers,
-            pin_memory=pin_memory,
-        )
-        if val_dataset is not None
-        else None
-    )
-
-    # 4. Model, Loss, Optimizer
-    model = build_model(config, device=device)
-    loss_fn = build_loss_function(config, device=device)
-    optimizer = build_optimizer(model, config)
-    target_idx = train_dataset.target_idx
-
-    epochs = int(config.get("training", {}).get("epochs", 30))
-    history: Dict[str, List[float]] = {
-        "train_loss": [],
-        "train_acc": [],
-        "train_precision": [],
-        "train_recall": [],
-        "train_iou": [],
-        "train_f1": [],
-        "val_loss": [],
-        "val_acc": [],
-    }
-
+    epochs: int,
+    patience: int,
+    checkpoints_dir: Path,
+    outputs_dir: Path,
+    config: Dict[str, Any],
+    tag: str,
+    scheduler: Optional[torch.optim.lr_scheduler.LRScheduler] = None,
+) -> Dict[str, Any]:
+    history: Dict[str, List[float]] = {k: [] for k in ("train_loss", "train_acc", "train_f1", "val_loss", "val_acc", "val_f1")}
     best_val_loss = float("inf")
-    early_cfg = config.get("training", {}).get("early_stopping", {})
-    patience = int(early_cfg.get("patience", 10))
-    early_stopping_counter = 0
-
-    print(f"[Space_DP] Starting training for {epochs} epochs...")
+    wait = 0
 
     for epoch in range(1, epochs + 1):
-        train_loss, train_metrics = train_one_epoch(
-            model, train_loader, loss_fn, optimizer, device, target_idx
-        )
+        train_loss, tm = train_one_epoch(model, train_loader, loss_fn, optimizer, device, target_class_idx=1)
+        vm = evaluate_model(model, val_loader, device, target_class_idx=1, loss_fn=loss_fn)
+        val_loss = vm["loss"]
+        if scheduler is not None:
+            scheduler.step()
+
         history["train_loss"].append(train_loss)
-        history["train_acc"].append(train_metrics["accuracy"])
-        history["train_precision"].append(train_metrics["precision"])
-        history["train_recall"].append(train_metrics["recall"])
-        history["train_iou"].append(train_metrics["iou"])
-        history["train_f1"].append(train_metrics["f1"])
+        history["train_acc"].append(tm["accuracy"])
+        history["train_f1"].append(tm["f1"])
+        history["val_loss"].append(val_loss)
+        history["val_acc"].append(vm["accuracy"])
+        history["val_f1"].append(vm["f1"])
 
-        val_loss_str = "N/A"
-        is_best = False
-
-        if val_loader:
-            val_loss, val_metrics = validate_one_epoch(
-                model, val_loader, loss_fn, device, target_idx
-            )
-            history["val_loss"].append(val_loss)
-            history["val_acc"].append(val_metrics["accuracy"])
-            val_loss_str = f"{val_loss:.4f} | Val Acc: {val_metrics['accuracy']:.2%}"
-
-            if val_loss < best_val_loss:
-                best_val_loss = val_loss
-                is_best = True
-                early_stopping_counter = 0
-            else:
-                early_stopping_counter += 1
+        is_best = val_loss < best_val_loss
+        if is_best:
+            best_val_loss = val_loss
+            wait = 0
+        else:
+            wait += 1
 
         print(
-            f"Epoch {epoch:02d}/{epochs:02d} | "
-            f"Train Loss: {train_loss:.4f} | "
-            f"Acc: {train_metrics['accuracy']:.2%} | "
-            f"Prec: {train_metrics['precision']:.2%} | "
-            f"Rec: {train_metrics['recall']:.2%} | "
-            f"F1: {train_metrics['f1']:.2%} | "
-            f"Val Loss: {val_loss_str}"
+            f"[{tag}] Epoch {epoch:02d}/{epochs:02d} | "
+            f"Train Loss: {train_loss:.4f} Acc: {tm['accuracy']:.2%} F1: {tm['f1']:.2%} | "
+            f"Val Loss: {val_loss:.4f} Acc: {vm['accuracy']:.2%} F1: {vm['f1']:.2%} IoU: {vm['iou']:.2%}"
         )
 
-        # Save checkpoint
-        save_metrics = {
-            "train_loss": train_loss,
-            "train_acc": train_metrics["accuracy"],
-            "train_f1": train_metrics["f1"],
-            "val_loss": best_val_loss if val_loader else 0.0,
-        }
         save_checkpoint(
             model,
             optimizer,
             epoch,
-            save_metrics,
+            {
+                "train_loss": train_loss,
+                "train_acc": tm["accuracy"],
+                "train_f1": tm["f1"],
+                "val_loss": val_loss,
+                "val_acc": vm["accuracy"],
+                "val_f1": vm["f1"],
+                "val_iou": vm["iou"],
+            },
             checkpoints_dir,
             config=config,
             is_best=is_best,
         )
 
-        if early_cfg.get("enabled", False) and early_stopping_counter >= patience:
-            print(f"[Space_DP] Early stopping triggered at epoch {epoch} (patience={patience}).")
+        if patience > 0 and wait >= patience:
+            print(f"[{tag}] Early stopping at epoch {epoch}.")
             break
 
-    # Save training curves
-    plot_file = outputs_dir / f"training_curves_{timestamp}.png"
-    plot_training_history(history, save_path=plot_file)
-
+    plot_training_history(history, save_path=checkpoints_dir / "training_curves.png", show_plot=False)
     return {
         "checkpoints_dir": str(checkpoints_dir),
-        "history": history,
+        "best_checkpoint": str(checkpoints_dir / "best.pt"),
         "best_val_loss": best_val_loss,
+        "history": history,
     }
 
 
-def train_yolo(config: Dict[str, Any]) -> Dict[str, Any]:
-    """Train YOLOv8 on chipped satellite imagery using YAML configuration."""
+# ==============================================================================
+# 1. Dedicated Training: YOLOv8 Detector (xView @ 640x640, single `vehicle` class)
+# ==============================================================================
+
+def train_yolo(
+    config: Dict[str, Any],
+    data_config: Optional[Dict[str, Any]] = None,
+    epochs: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Train YOLOv8 object detector on Kaggle xView unified `vehicle` annotations."""
+    seed_everything(int(config.get("system", {}).get("seed", 42)))
+    data_config = _get_xview_config(config, data_config)
     yolo_cfg = config.get("model", {}).get("yolov8", {})
-    ds_cfg = config.get("dataset", {})
+    train_cfg = config.get("training", {}).get("yolov8", config.get("training", {}))
     paths_cfg = config.get("paths", {})
-    dataset_root = paths_cfg.get("dataset_root", "DATASET_MIDTERM")
-    yolo_export_dir = config.get("preprocessing", {}).get("yolo_export_dir", f"{dataset_root}/yolo_dataset")
+    default_img_size = int(config.get("xview", {}).get("img_size", 640))
 
-    target_classes = yolo_cfg.get("target_classes", ds_cfg.get("target_classes", ["large-vehicle", "small-vehicle"]))
-    target_class_weight = yolo_cfg.get("target_class_weight", ds_cfg.get("target_weight", 7.0))
-    imgsz = int(yolo_cfg.get("imgsz", 256))
+    checkpoints_dir = Path(paths_cfg.get("checkpoints_dir", "checkpoints"))
+    checkpoints_dir.mkdir(parents=True, exist_ok=True)
 
-    # Export dataset to YOLO format if needed (or when weighted train.txt is missing / forced)
-    data_yaml_path = Path(yolo_export_dir) / "data.yaml"
-    train_manifest_path = Path(yolo_export_dir) / "train.txt"
-    force_export = bool(yolo_cfg.get("force_export", False))
-    if force_export or not data_yaml_path.exists() or not train_manifest_path.exists():
-        print(f"[Space_DP] Generating YOLOv8 dataset format at: {yolo_export_dir} (class weight={target_class_weight})")
-        data_yaml_path = export_chips_to_yolo_format(
-            dataset_root=dataset_root,
-            output_dir=yolo_export_dir,
-            target_classes=target_classes,
-            img_size=imgsz,
-            target_class_weight=target_class_weight,
-        )
+    xview_root = resolve_xview_root(data_config, project_root=config.get("_project_root"))
+    vehicle_ids = get_xview_vehicle_ids(data_config)
+
+    root_tag = hashlib.sha1(f"{xview_root}:{sorted(vehicle_ids)}".encode("utf-8")).hexdigest()[:10]
+    prepared_root = Path(tempfile.gettempdir()) / f"space_dp_xview_vehicles_{root_tag}"
+    prepared_root.mkdir(parents=True, exist_ok=True)
+
+    resolved_data: Dict[str, Any] = {"path": str(prepared_root), "nc": 1, "names": {0: "vehicle"}}
+    vehicle_counts = {s: 0 for s in ("train", "val", "test")}
+    train_img_total, train_img_pos = 0, 0
+
+    for split in ("train", "val", "test"):
+        manifest = data_config.get(split)
+        if not manifest:
+            continue
+        manifest_path = Path(manifest) if Path(manifest).is_absolute() else xview_root / manifest
+        image_dir, label_dir = prepared_root / "images" / split, prepared_root / "labels" / split
+        shutil.rmtree(image_dir, ignore_errors=True)
+        shutil.rmtree(label_dir, ignore_errors=True)
+        image_dir.mkdir(parents=True, exist_ok=True)
+        label_dir.mkdir(parents=True, exist_ok=True)
+
+        for entry in manifest_path.read_text(encoding="utf-8").splitlines():
+            if not entry.strip():
+                continue
+            image_path = resolve_xview_image_path(entry, xview_root)
+            source_label = image_path.with_suffix(".txt")
+            filtered = []
+            for line in source_label.read_text(encoding="utf-8").splitlines():
+                vals = line.split()
+                if len(vals) == 5 and int(vals[0]) in vehicle_ids:
+                    filtered.append("0 " + " ".join(f"{float(v):.8f}" for v in vals[1:]))
+            vehicle_counts[split] += len(filtered)
+            if split == "train":
+                train_img_total += 1
+                train_img_pos += int(len(filtered) > 0)
+
+            local_img = image_dir / image_path.name
+            if not local_img.exists():
+                local_img.symlink_to(image_path)
+            (label_dir / f"{image_path.stem}.txt").write_text("\n".join(filtered) + ("\n" if filtered else ""), encoding="utf-8")
+
+        resolved_data[split] = f"images/{split}"
+
+    data_yaml_path = prepared_root / "data.yaml"
+    data_yaml_path.write_text(yaml.safe_dump(resolved_data, sort_keys=False), encoding="utf-8")
+
+    # Compute coherent classification loss gain from vehicle appearance rate when set to "auto"
+    cls_cfg = yolo_cfg.get("cls_loss_weight", "auto")
+    if str(cls_cfg).lower() == "auto":
+        cls_loss_weight = round(train_img_total / (2.0 * max(1, train_img_pos)), 3)
+    else:
+        cls_loss_weight = float(cls_cfg)
+
+    imgsz = int(yolo_cfg.get("imgsz", default_img_size))
+    print(
+        f"[YOLOv8] Unified class='vehicle' ({len(vehicle_ids)} xView subtypes) | imgsz={imgsz} | "
+        f"train positive imgs={train_img_pos}/{train_img_total} ({train_img_pos / max(1, train_img_total):.1%}) | "
+        f"cls_loss_weight={cls_loss_weight}"
+    )
 
     detector = YOLOv8Detector(
         model_name=yolo_cfg.get("model_name", "yolov8n.pt"),
         conf_threshold=float(yolo_cfg.get("conf_threshold", 0.25)),
         iou_threshold=float(yolo_cfg.get("iou_threshold", 0.45)),
-        target_classes=target_classes,
+        target_classes=["vehicle"],
     )
 
-    train_cfg = config.get("training", {})
-    opt_cfg = train_cfg.get("optimizer", {})
-    early_cfg = train_cfg.get("early_stopping", {})
+    dev_cfg = str(config.get("system", {}).get("device", "cuda")).lower()
+    device = "cpu" if dev_cfg == "cpu" else (dev_cfg.split(":", 1)[1] if ":" in dev_cfg else "0") if dev_cfg.startswith("cuda") else dev_cfg
+    base_run_name = str(yolo_cfg.get("run_name", "yolov8_vehicle"))
+    run_dir = create_run_dir(checkpoints_dir, base_run_name)
+    print(f"[YOLOv8] Run directory: {run_dir}")
 
-    epochs = int(train_cfg.get("epochs", 50))
-    batch = int(train_cfg.get("batch_size", 16))
-    lr0 = float(opt_cfg.get("lr", train_cfg.get("learning_rate", 0.001)))
-    optimizer_name = str(opt_cfg.get("name", "AdamW"))
-    weight_decay = float(opt_cfg.get("weight_decay", 0.0005))
-    patience = int(early_cfg.get("patience", 6)) if early_cfg.get("enabled", True) else 0
-    checkpoints_dir = paths_cfg.get("checkpoints_dir", "checkpoints")
-    run_name = str(yolo_cfg.get("run_name", "yolov8_vehicle_run_v2"))
-
-    # Augmentation controls from config (preserve satellite colors & avoid mosaic splitting)
-    mosaic = float(yolo_cfg.get("mosaic", 0.0))
-    flipud = float(yolo_cfg.get("flipud", 0.0))
-    hsv_h = float(yolo_cfg.get("hsv_h", 0.0))
-    hsv_s = float(yolo_cfg.get("hsv_s", 0.0))
-    hsv_v = float(yolo_cfg.get("hsv_v", 0.0))
-
-    print(
-        f"[Space_DP] Starting YOLOv8 training ({epochs} epochs, imgsz={imgsz}, batch={batch}, "
-        f"optimizer={optimizer_name}, lr0={lr0}, flipud={flipud}, mosaic={mosaic}, "
-        f"class_weight={target_class_weight}, run={run_name})..."
-    )
     results = detector.train(
         data_yaml=data_yaml_path,
-        epochs=epochs,
+        device=device,
+        epochs=int(epochs if epochs is not None else train_cfg.get("epochs", 30)),
         imgsz=imgsz,
-        batch=batch,
-        optimizer=optimizer_name,
-        lr0=lr0,
-        weight_decay=weight_decay,
-        patience=patience,
-        project=checkpoints_dir,
-        name=run_name,
-        mosaic=mosaic,
-        flipud=flipud,
-        hsv_h=hsv_h,
-        hsv_s=hsv_s,
-        hsv_v=hsv_v,
+        batch=int(train_cfg.get("batch_size", 8)),
+        optimizer=str(train_cfg.get("optimizer", "AdamW")),
+        lr0=float(train_cfg.get("learning_rate", 1e-4)),
+        weight_decay=float(train_cfg.get("weight_decay", 5e-4)),
+        patience=int(train_cfg.get("patience", 6)),
+        project=str(checkpoints_dir),
+        name=run_dir.name,
+        mosaic=float(yolo_cfg.get("mosaic", 0.0)),
+        flipud=float(yolo_cfg.get("flipud", 0.5)),
+        hsv_h=float(yolo_cfg.get("hsv_h", 0.0)),
+        hsv_s=float(yolo_cfg.get("hsv_s", 0.0)),
+        hsv_v=float(yolo_cfg.get("hsv_v", 0.0)),
+        cls=cls_loss_weight,
         exist_ok=True,
     )
-    return {"results": results, "data_yaml": str(data_yaml_path), "checkpoints_dir": f"{checkpoints_dir}/{run_name}"}
+    return {
+        "results": results,
+        "data_yaml": str(data_yaml_path),
+        "checkpoints_dir": str(run_dir),
+        "best_checkpoint": str(run_dir / "weights" / "best.pt"),
+        "vehicle_boxes": vehicle_counts,
+        "cls_loss_weight": cls_loss_weight,
+    }
+
+
+# ==============================================================================
+# 2. Dedicated Training: MobileNet CNN (xView @ 640x640)
+# ==============================================================================
+
+def train_mobilenet(
+    config: Dict[str, Any],
+    data_config: Optional[Dict[str, Any]] = None,
+    max_samples: Optional[int] = None,
+    epochs: Optional[int] = None,
+    save_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Train MobileNet CNN baseline on Kaggle xView unified vehicle classification."""
+    seed_everything(int(config.get("system", {}).get("seed", 42)))
+    device = get_device(config.get("system", {}).get("device", "cuda"))
+    data_config = _get_xview_config(config, data_config)
+
+    cfg = config.get("training", {}).get("mobilenet", {})
+    paths_cfg = config.get("paths", {})
+    img_size = int(cfg.get("img_size", config.get("xview", {}).get("img_size", 640)))
+    batch_size = int(cfg.get("batch_size", 8))
+    lr = float(cfg.get("learning_rate", 1e-3))
+    weight_decay = float(cfg.get("weight_decay", 1e-4))
+    n_epochs = int(epochs if epochs is not None else cfg.get("epochs", 15))
+    patience = int(cfg.get("patience", 5))
+    run_name = str(cfg.get("run_name", "mobilenet_xview"))
+
+    train_loader, val_loader, train_labels = _make_xview_loaders(
+        config,
+        data_config,
+        img_size=img_size,
+        batch_size=batch_size,
+        num_workers=int(cfg.get("num_workers", 2)),
+        max_samples=max_samples,
+    )
+
+    model = build_model(config, device=device, model_type="mobilenet")
+    class_weights = compute_balanced_class_weights(train_labels, device, override=cfg.get("class_weight", "auto"))
+    print(
+        f"[MobileNet] Device={device} | Params={sum(p.numel() for p in model.parameters()):,} | "
+        f"loss_weights=[bg={class_weights[0]:.3f}, vehicle={class_weights[1]:.3f}] | lr={lr} | epochs={n_epochs}"
+    )
+
+    loss_fn = nn.CrossEntropyLoss(weight=class_weights)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+
+    base_ckpt_dir = Path(save_dir) if save_dir else Path(paths_cfg.get("checkpoints_dir", "checkpoints"))
+    ckpt_dir = create_run_dir(base_ckpt_dir, run_name)
+    out_dir = Path(paths_cfg.get("outputs_dir", "outputs"))
+    print(f"[MobileNet] Run directory: {ckpt_dir}")
+
+    return _run_classification_loop(
+        model=model,
+        train_loader=train_loader,
+        val_loader=val_loader,
+        loss_fn=loss_fn,
+        optimizer=optimizer,
+        device=device,
+        epochs=n_epochs,
+        patience=patience,
+        checkpoints_dir=ckpt_dir,
+        outputs_dir=out_dir,
+        config=config,
+        tag=ckpt_dir.name,
+    )
+
+
+# ==============================================================================
+# 3. Dedicated Training: ViT (DINOv2 Teacher or Compact ViT Student @ 640x640)
+# ==============================================================================
+
+def train_vit(
+    config: Dict[str, Any],
+    data_config: Optional[Dict[str, Any]] = None,
+    role: str = "teacher",
+    max_samples: Optional[int] = None,
+    epochs: Optional[int] = None,
+    save_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Train/fine-tune ViT teacher (DINOv2) or ViT student (TinyViT) on Kaggle xView."""
+    seed_everything(int(config.get("system", {}).get("seed", 42)))
+    device = get_device(config.get("system", {}).get("device", "cuda"))
+    data_config = _get_xview_config(config, data_config)
+
+    model_type = "vit_teacher" if role == "teacher" else "vit_student"
+    cfg = config.get("training", {}).get(model_type, {})
+    paths_cfg = config.get("paths", {})
+
+    img_size = int(cfg.get("img_size", config.get("xview", {}).get("img_size", 640)))
+    batch_size = int(cfg.get("batch_size", 8))
+    lr = float(cfg.get("learning_rate", 5e-4 if role == "teacher" else 1e-3))
+    weight_decay = float(cfg.get("weight_decay", 1e-4))
+    n_epochs = int(epochs if epochs is not None else cfg.get("epochs", 10))
+    patience = int(cfg.get("patience", 4))
+    run_name = str(cfg.get("run_name", f"{model_type}_xview"))
+
+    train_loader, val_loader, train_labels = _make_xview_loaders(
+        config,
+        data_config,
+        img_size=img_size,
+        batch_size=batch_size,
+        num_workers=int(cfg.get("num_workers", 2)),
+        max_samples=max_samples,
+    )
+
+    model = build_model(config, device=device, model_type=model_type)
+    trainable = [p for p in model.parameters() if p.requires_grad]
+    class_weights = compute_balanced_class_weights(train_labels, device, override=cfg.get("class_weight", "auto"))
+    print(
+        f"[{model_type}] Device={device} | Params={sum(p.numel() for p in model.parameters()):,} "
+        f"(trainable={sum(p.numel() for p in trainable):,}) | "
+        f"loss_weights=[bg={class_weights[0]:.3f}, vehicle={class_weights[1]:.3f}] | lr={lr} | epochs={n_epochs}"
+    )
+
+    loss_fn = nn.CrossEntropyLoss(weight=class_weights)
+    optimizer = torch.optim.AdamW(trainable, lr=lr, weight_decay=weight_decay)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, n_epochs))
+
+    base_ckpt_dir = Path(save_dir) if save_dir else Path(paths_cfg.get("checkpoints_dir", "checkpoints"))
+    ckpt_dir = create_run_dir(base_ckpt_dir, run_name)
+    out_dir = Path(paths_cfg.get("outputs_dir", "outputs"))
+    print(f"[{model_type}] Run directory: {ckpt_dir}")
+
+    return _run_classification_loop(
+        model=model,
+        train_loader=train_loader,
+        val_loader=val_loader,
+        loss_fn=loss_fn,
+        optimizer=optimizer,
+        device=device,
+        epochs=n_epochs,
+        patience=patience,
+        checkpoints_dir=ckpt_dir,
+        outputs_dir=out_dir,
+        config=config,
+        tag=ckpt_dir.name,
+        scheduler=scheduler,
+    )
+
+
+# ==============================================================================
+# 4. Dispatcher
+# ==============================================================================
+
+def train_model(
+    config: Dict[str, Any],
+    data_config: Optional[Dict[str, Any]] = None,
+    model_type: Optional[str] = None,
+    max_samples: Optional[int] = None,
+    epochs: Optional[int] = None,
+    save_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Dispatch training to train_yolo, train_mobilenet, or train_vit."""
+    m_type = (model_type or config.get("model", {}).get("type", "yolov8")).lower()
+    if m_type in ("yolov8", "yolo"):
+        return train_yolo(config, data_config=data_config, epochs=epochs)
+    if m_type == "mobilenet":
+        return train_mobilenet(config, data_config=data_config, max_samples=max_samples, epochs=epochs, save_dir=save_dir)
+    if m_type in ("vit_teacher", "dino", "dinov2"):
+        return train_vit(config, data_config=data_config, role="teacher", max_samples=max_samples, epochs=epochs, save_dir=save_dir)
+    if m_type in ("vit_student", "vit", "tiny_vit"):
+        return train_vit(config, data_config=data_config, role="student", max_samples=max_samples, epochs=epochs, save_dir=save_dir)
+    raise ValueError(f"Unknown model_type for training: {m_type}")

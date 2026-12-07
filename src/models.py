@@ -1,34 +1,26 @@
-"""Model architectures and factories for Space_DP.
-
-Includes:
-1. MobileNet: Lightweight CNN baseline for edge/Jetson deployment.
-2. YOLOv8Detector: Ultralytics YOLOv8 wrapper specialized for vehicle and
-   large-vehicle object detection.
-3. Model factory (build_model) parameterized by config.yaml.
-"""
+"""Model architectures and factory for Space_DP (MobileNet, YOLOv8, DINOv2, TinyViT)."""
 
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Union
+
 import torch
 import torch.nn as nn
-import timm
+import torch.nn.functional as F
 
 
 # ==============================================================================
-# 1. MobileNet Baseline CNN
+# 1. MobileNet (CNN Student / Baseline)
 # ==============================================================================
 
 class DepthwiseSeparableConv(nn.Module):
-    """Depthwise separable convolution block (Depthwise + Pointwise)."""
+    """Depthwise + pointwise convolution block."""
 
     def __init__(self, in_ch: int, out_ch: int, stride: int = 1) -> None:
         super().__init__()
         self.block = nn.Sequential(
-            # 1. Depthwise conv (spatial filtering per channel)
             nn.Conv2d(in_ch, in_ch, kernel_size=3, stride=stride, padding=1, groups=in_ch, bias=False),
             nn.BatchNorm2d(in_ch),
             nn.ReLU(inplace=True),
-            # 2. Pointwise conv (1x1 projection across channels)
             nn.Conv2d(in_ch, out_ch, kernel_size=1, stride=1, padding=0, bias=False),
             nn.BatchNorm2d(out_ch),
             nn.ReLU(inplace=True),
@@ -39,68 +31,47 @@ class DepthwiseSeparableConv(nn.Module):
 
 
 class MobileNet(nn.Module):
-    """MobileNet CNN for Earth Observation chip classification / detection.
+    """Lightweight MobileNet CNN for binary truck or chip classification."""
 
-    Designed for low-latency inference on NVIDIA Jetson edge accelerators.
-    """
-
-    def __init__(self, num_classes: int = 16, in_channels: int = 3, dropout: float = 0.3) -> None:
+    def __init__(
+        self,
+        num_classes: int = 2,
+        in_channels: int = 3,
+        dropout: float = 0.3,
+        width_mult: float = 1.0,
+    ) -> None:
         super().__init__()
         self.num_classes = num_classes
+        c = lambda ch: max(8, int(round(ch * width_mult)))
 
-        self.stem = nn.Sequential(
-            nn.Conv2d(in_channels, 32, kernel_size=3, stride=2, padding=1, bias=False),
-            nn.BatchNorm2d(32),
+        self.features = nn.Sequential(
+            nn.Conv2d(in_channels, c(32), kernel_size=3, stride=2, padding=1, bias=False),
+            nn.BatchNorm2d(c(32)),
             nn.ReLU(inplace=True),
+            DepthwiseSeparableConv(c(32), c(64), stride=1),
+            DepthwiseSeparableConv(c(64), c(128), stride=2),
+            DepthwiseSeparableConv(c(128), c(128), stride=1),
+            DepthwiseSeparableConv(c(128), c(256), stride=2),
+            DepthwiseSeparableConv(c(256), c(256), stride=1),
+            DepthwiseSeparableConv(c(256), c(512), stride=2),
+            nn.AdaptiveAvgPool2d(1),
         )
-
-        self.layer1 = DepthwiseSeparableConv(32, 64, stride=1)
-        self.layer2 = DepthwiseSeparableConv(64, 128, stride=2)
-        self.layer3 = DepthwiseSeparableConv(128, 128, stride=1)
-        self.layer4 = DepthwiseSeparableConv(128, 256, stride=2)
-        self.layer5 = DepthwiseSeparableConv(256, 256, stride=1)
-        self.layer6 = DepthwiseSeparableConv(256, 512, stride=2)
-
-        self.pool = nn.AdaptiveAvgPool2d(1)
         self.head = nn.Sequential(
             nn.Flatten(),
             nn.Dropout(dropout),
-            nn.Linear(512, num_classes),
+            nn.Linear(c(512), num_classes),
         )
 
-    def forward_features(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Forward pass returning both final pooled features and intermediate feature map.
-
-        Useful for Channel-Wise Distillation (CWD).
-        """
-        x = self.stem(x)
-        x = self.layer1(x)
-        x = self.layer2(x)
-        x = self.layer3(x)
-        x = self.layer4(x)
-        x = self.layer5(x)
-        feat_map = self.layer6(x)
-        pooled = self.pool(feat_map)
-        return pooled, feat_map
-
-    def forward(self, x: torch.Tensor, return_features: bool = False) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
-        pooled, feat_map = self.forward_features(x)
-        logits = self.head(pooled)
-        if return_features:
-            return logits, feat_map
-        return logits
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.head(self.features(x))
 
 
 # ==============================================================================
-# 2. YOLOv8 Vehicle & Large-Vehicle Detector
+# 2. YOLOv8 (Teacher Track A)
 # ==============================================================================
 
 class YOLOv8Detector:
-    """Ultralytics YOLOv8 wrapper for vehicle and large-vehicle detection.
-
-    Provides a clean, unified API for training, validation, inference,
-    and TensorRT/ONNX export for NVIDIA Jetson deployment.
-    """
+    """Thin Ultralytics YOLOv8 wrapper with GPU teacher-logit extraction."""
 
     def __init__(
         self,
@@ -110,193 +81,239 @@ class YOLOv8Detector:
         iou_threshold: float = 0.45,
         target_classes: Optional[List[str]] = None,
     ) -> None:
-        """Initialize the YOLOv8 Detector.
-
-        Args:
-            model_name: Base weights ('yolov8n.pt', 'yolov8s.pt') or YAML config.
-            task: Task type ('detect').
-            conf_threshold: Default confidence threshold for detection.
-            iou_threshold: Default NMS IoU threshold.
-            target_classes: Filter class names (e.g., ['large-vehicle', 'small-vehicle']).
-        """
         from ultralytics import YOLO
 
         self.model_name = model_name
-        self.task = task
         self.conf_threshold = conf_threshold
         self.iou_threshold = iou_threshold
-        self.target_classes = target_classes or ["large-vehicle", "small-vehicle"]
-
+        self.target_classes = target_classes or ["vehicle"]
         self.model = YOLO(model_name, task=task)
+        self._raw_device: Optional[torch.device] = None
 
-    def train(
-        self,
-        data_yaml: Union[str, Path],
-        epochs: int = 50,
-        imgsz: int = 512,
-        batch: int = 16,
-        device: str = "0",
-        project: str = "outputs/yolo",
-        name: str = "yolov8_vehicle_experiment",
-        **kwargs: Any,
-    ) -> Any:
-        """Train the YOLOv8 model on a prepared dataset.
+    def train(self, data_yaml: Union[str, Path], **kwargs: Any) -> Any:
+        return self.model.train(data=str(data_yaml), **kwargs)
 
-        Args:
-            data_yaml: Path to data.yaml containing train/val paths and class names.
-            epochs: Total training epochs.
-            imgsz: Input image dimensions.
-            batch: Batch size.
-            device: CUDA device index or 'cpu'.
-            project: Directory to save run results.
-            name: Subdirectory name for the experiment.
-            **kwargs: Extra arguments passed to ultralytics.YOLO.train.
+    def predict(self, source: Any, conf: Optional[float] = None, iou: Optional[float] = None, **kwargs: Any) -> List[Any]:
+        return self.model.predict(source=source, conf=conf or self.conf_threshold, iou=iou or self.iou_threshold, **kwargs)
 
-        Returns:
-            Any: Ultralytics training results summary.
-        """
-        results = self.model.train(
-            data=str(data_yaml),
-            epochs=epochs,
-            imgsz=imgsz,
-            batch=batch,
-            device=device,
-            project=project,
-            name=name,
-            **kwargs,
-        )
-        return results
-
-    def predict(
-        self,
-        source: Any,
-        conf: Optional[float] = None,
-        iou: Optional[float] = None,
-        imgsz: int = 512,
-        save: bool = False,
-        **kwargs: Any,
-    ) -> List[Any]:
-        """Run object detection on an image, numpy array, or directory.
-
-        Args:
-            source: Image path, numpy array, PIL Image, or directory.
-            conf: Confidence threshold override.
-            iou: NMS IoU threshold override.
-            imgsz: Input resolution.
-            save: Whether to save annotated prediction images.
-            **kwargs: Additional prediction parameters.
-
-        Returns:
-            List[ultralytics.engine.results.Results]: Detection results.
-        """
-        return self.model.predict(
-            source=source,
-            conf=conf or self.conf_threshold,
-            iou=iou or self.iou_threshold,
-            imgsz=imgsz,
-            save=save,
-            **kwargs,
-        )
-
-    def validate(self, data_yaml: Union[str, Path], imgsz: int = 512) -> Any:
-        """Run validation on the dataset to compute mAP50, mAP50-95.
-
-        Args:
-            data_yaml: Path to data.yaml.
-            imgsz: Input image resolution.
-
-        Returns:
-            Any: Validation metrics object.
-        """
+    def validate(self, data_yaml: Union[str, Path], imgsz: int = 640) -> Any:
         return self.model.val(data=str(data_yaml), imgsz=imgsz)
 
-    def export(self, format: str = "onnx", **kwargs: Any) -> str:
-        """Export the model for production / Jetson deployment.
+    @torch.no_grad()
+    def predict_vehicle_logits(self, images: torch.Tensor, imgsz: int = 640) -> torch.Tensor:
+        """Convert max YOLOv8 vehicle detection confidence per image into 2-class logits (B, 2)."""
+        raw = self.model.model
+        if self._raw_device != images.device:
+            raw.to(images.device).eval()
+            for p in raw.parameters():
+                p.requires_grad = False
+            self._raw_device = images.device
 
-        Args:
-            format: Target export format ('onnx', 'engine', 'torchscript').
-            **kwargs: Additional export arguments (e.g. half=True, dynamic=True).
+        x = images
+        if x.shape[-2:] != (imgsz, imgsz):
+            x = F.interpolate(x, size=(imgsz, imgsz), mode="bilinear", align_corners=False)
 
-        Returns:
-            str: Path to the exported model file.
-        """
-        return str(self.model.export(format=format, **kwargs))
+        out = raw(x)
+        pred = out[0] if isinstance(out, (tuple, list)) else out
+        # pred shape: (B, 4 + nc, N_anchors); channels 4: are sigmoid class probabilities
+        p_vehicle = pred[:, 4:, :].amax(dim=(1, 2)).clamp(1e-5, 1.0 - 1e-5)
+        thresh = torch.tensor(self.conf_threshold, device=p_vehicle.device, dtype=p_vehicle.dtype).clamp(1e-5, 1.0 - 1e-5)
+        z = (torch.logit(p_vehicle) - torch.logit(thresh)).clamp(-6.0, 6.0)
+        return torch.stack([-0.5 * z, 0.5 * z], dim=-1)
+
+    predict_truck_logits = predict_vehicle_logits
 
 
 # ==============================================================================
-# 3. Model Factory
+# 3. DINOv2 Teacher & Compact ViT Student (Track B)
 # ==============================================================================
 
-def build_model(config: Dict[str, Any], device: Optional[torch.device] = None) -> Union[nn.Module, YOLOv8Detector]:
-    """Factory function to instantiate models from configuration parameters.
+class DINOv2Classifier(nn.Module):
+    """DINOv2 backbone with built-in ImageNet normalization and linear classification head."""
 
-    Args:
-        config: Full project configuration dictionary.
-        device: Device to place PyTorch modules on.
+    def __init__(
+        self,
+        backbone_name: str = "dinov2_vitb14_reg",
+        num_classes: int = 2,
+        img_size: int = 640,
+        freeze_backbone: bool = True,
+        dropout: float = 0.1,
+    ) -> None:
+        super().__init__()
+        self.backbone_name = backbone_name
+        self.img_size = img_size
+        self.patch_size = 14
+        self.freeze_backbone = freeze_backbone
 
-    Returns:
-        Union[nn.Module, YOLOv8Detector]: Built model instance.
-    """
+        self.backbone = torch.hub.load("facebookresearch/dinov2", backbone_name)
+        embed_dim = int(getattr(self.backbone, "embed_dim", 768))
+
+        if freeze_backbone:
+            for p in self.backbone.parameters():
+                p.requires_grad = False
+            self.backbone.eval()
+
+        self.head = nn.Sequential(
+            nn.Dropout(dropout),
+            nn.Linear(embed_dim, num_classes),
+        )
+        self.register_buffer("mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
+        self.register_buffer("std", torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1))
+
+    def train(self, mode: bool = True) -> "DINOv2Classifier":
+        super().train(mode)
+        if self.freeze_backbone:
+            self.backbone.eval()
+        return self
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.shape[-2:] != (self.img_size, self.img_size):
+            x = F.interpolate(x, size=(self.img_size, self.img_size), mode="bilinear", align_corners=False)
+        x = (x - self.mean) / self.std
+
+        # Pad right/bottom to next multiple of patch_size=14 (e.g. 640 -> 644) without distorting pixels
+        h, w = x.shape[-2:]
+        pad_h = (self.patch_size - h % self.patch_size) % self.patch_size
+        pad_w = (self.patch_size - w % self.patch_size) % self.patch_size
+        if pad_h or pad_w:
+            x = F.pad(x, (0, pad_w, 0, pad_h))
+
+        if self.freeze_backbone:
+            with torch.no_grad(), torch.amp.autocast("cuda", enabled=x.is_cuda):
+                feats = self.backbone(x)
+            feats = feats.float()
+        else:
+            feats = self.backbone(x)
+        return self.head(feats)
+
+
+class TinyViT(nn.Module):
+    """Minimal, edge-friendly Vision Transformer classifier."""
+
+    def __init__(
+        self,
+        num_classes: int = 2,
+        img_size: int = 640,
+        patch_size: int = 16,
+        in_channels: int = 3,
+        embed_dim: int = 64,
+        depth: int = 3,
+        num_heads: int = 4,
+        dropout: float = 0.1,
+    ) -> None:
+        super().__init__()
+        self.img_size = img_size
+        num_patches = (img_size // patch_size) ** 2
+
+        self.patch_embed = nn.Conv2d(in_channels, embed_dim, kernel_size=patch_size, stride=patch_size)
+        self.cls_token = nn.Parameter(torch.zeros(1, 1, embed_dim))
+        self.pos_embed = nn.Parameter(torch.randn(1, num_patches + 1, embed_dim) * 0.02)
+
+        encoder_layer = nn.TransformerEncoderLayer(
+            d_model=embed_dim,
+            nhead=num_heads,
+            dim_feedforward=embed_dim * 2,
+            dropout=dropout,
+            activation="gelu",
+            batch_first=True,
+            norm_first=True,
+        )
+        self.encoder = nn.TransformerEncoder(encoder_layer, num_layers=depth, enable_nested_tensor=False)
+        self.norm = nn.LayerNorm(embed_dim)
+        self.head = nn.Linear(embed_dim, num_classes)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if not torch.jit.is_tracing() and x.shape[-2:] != (self.img_size, self.img_size):
+            x = F.interpolate(x, size=(self.img_size, self.img_size), mode="bilinear", align_corners=False)
+        tokens = self.patch_embed(x).flatten(2).transpose(1, 2)
+        cls = self.cls_token.expand(tokens.size(0), -1, -1)
+        tokens = torch.cat([cls, tokens], dim=1) + self.pos_embed
+        tokens = self.encoder(tokens)
+        return self.head(self.norm(tokens[:, 0]))
+
+
+def build_Dinov2_teacher(num_classes: int = 2, img_size: int = 640, freeze_backbone: bool = True) -> nn.Module:
+    return DINOv2Classifier(
+        backbone_name="dinov2_vitb14_reg",
+        num_classes=num_classes,
+        img_size=img_size,
+        freeze_backbone=freeze_backbone,
+    )
+
+
+def build_Dinov2_student(num_classes: int = 2, img_size: int = 640, freeze_backbone: bool = False) -> nn.Module:
+    return DINOv2Classifier(
+        backbone_name="dinov2_vits14_reg",
+        num_classes=num_classes,
+        img_size=img_size,
+        freeze_backbone=freeze_backbone,
+    )
+
+
+# ==============================================================================
+# 4. Model Factory
+# ==============================================================================
+
+def build_model(
+    config: Dict[str, Any],
+    device: Optional[torch.device] = None,
+    model_type: Optional[str] = None,
+) -> Union[nn.Module, YOLOv8Detector]:
+    """Instantiate a model from config['model'] (or explicit model_type override)."""
     model_cfg = config.get("model", {})
-    model_type = model_cfg.get("type", "mobilenet").lower()
+    m_type = (model_type or model_cfg.get("type", "mobilenet")).lower()
 
-    if model_type == "mobilenet":
-        mb_cfg = model_cfg.get("mobilenet", {})
-        num_classes = mb_cfg.get("num_classes", config.get("dataset", {}).get("num_classes", 16))
-        in_channels = mb_cfg.get("in_channels", 3)
-        dropout = mb_cfg.get("dropout", 0.3)
+    if m_type == "mobilenet":
+        cfg = model_cfg.get("mobilenet", {})
+        model: nn.Module = MobileNet(
+            num_classes=int(cfg.get("num_classes", 2)),
+            in_channels=int(cfg.get("in_channels", 3)),
+            dropout=float(cfg.get("dropout", 0.3)),
+            width_mult=float(cfg.get("width_mult", 1.0)),
+        )
+        return model.to(device) if device else model
 
-        model = MobileNet(num_classes=num_classes, in_channels=in_channels, dropout=dropout)
-        if device:
-            model = model.to(device)
-        return model
-
-    if model_type in ("yolov8", "yolo"):
-        yolo_cfg = model_cfg.get("yolov8", {})
-        model_name = yolo_cfg.get("model_name", "yolov8n.pt")
-        conf = yolo_cfg.get("conf_threshold", 0.25)
-        iou = yolo_cfg.get("iou_threshold", 0.45)
-        target_classes = yolo_cfg.get("target_classes", ["large-vehicle", "small-vehicle"])
-
+    if m_type in ("yolov8", "yolo"):
+        cfg = model_cfg.get("yolov8", {})
         return YOLOv8Detector(
-            model_name=model_name,
-            conf_threshold=conf,
-            iou_threshold=iou,
-            target_classes=target_classes,
+            model_name=cfg.get("model_name", "yolov8n.pt"),
+            conf_threshold=float(cfg.get("conf_threshold", 0.25)),
+            iou_threshold=float(cfg.get("iou_threshold", 0.45)),
+            target_classes=cfg.get("target_classes", ["vehicle"]),
         )
 
-    if model_type == "ViT_teacher":
-        VT_cfg = model_cfg.get("ViT_Teacher",{})
-        # Build a VIT class
-    if model_type == "ViT_Student":
-        VS_cfg = model_cfg.get("ViT_Student", {})
+    if m_type in ("vit_teacher", "dino", "dinov2"):
+        cfg = model_cfg.get("vit_teacher", {})
+        model = DINOv2Classifier(
+            backbone_name=str(cfg.get("backbone", "dinov2_vitb14_reg")),
+            num_classes=int(cfg.get("num_classes", 2)),
+            img_size=int(cfg.get("img_size", 640)),
+            freeze_backbone=bool(cfg.get("freeze_backbone", True)),
+            dropout=float(cfg.get("dropout", 0.1)),
+        )
+        return model.to(device) if device else model
 
-    raise ValueError(f"Unknown model type in config: {model_type}")
+    if m_type in ("vit_student", "vit", "tiny_vit"):
+        cfg = model_cfg.get("vit_student", {})
+        arch = str(cfg.get("arch", "tiny_vit")).lower()
+        if arch == "tiny_vit":
+            model = TinyViT(
+                num_classes=int(cfg.get("num_classes", 2)),
+                img_size=int(cfg.get("img_size", 640)),
+                patch_size=int(cfg.get("patch_size", 16)),
+                embed_dim=int(cfg.get("embed_dim", 64)),
+                depth=int(cfg.get("depth", 3)),
+                num_heads=int(cfg.get("num_heads", 4)),
+                dropout=float(cfg.get("dropout", 0.1)),
+            )
+        else:
+            model = DINOv2Classifier(
+                backbone_name=arch,
+                num_classes=int(cfg.get("num_classes", 2)),
+                img_size=int(cfg.get("img_size", 640)),
+                freeze_backbone=bool(cfg.get("freeze_backbone", False)),
+                dropout=float(cfg.get("dropout", 0.1)),
+            )
+        return model.to(device) if device else model
 
-
-# ==============================================================================
-# 3. Build DINO
-# ==============================================================================
-
-def build_Dino(config:Dict[str,Any],device: Optional[torch.device] = None):
-
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    # Get Dino configuration
-    dino_config = config.get("model", {}.get("Dino",{}))
-    weight_path = dino_config.get("path_dino","chekpoint0029_4scale_swin")
-
-    # Load architecture
-    model = torch.hub.load("facebookresearch/dinov2", "dinov2_vitb14", pretrained=False)
-
-    # Load weights
-    ckpt = torch.laod(weight_path)
-    sd = ckpt.get("model", ckpt.get("state_dict", ckpt)) if isinstance(ckpt, dict) else ckpt
-
-    # Backbone
-    backbone = timm.create_model(
-    "swin_large_patch4_window12_384",  # à ajuster selon ton checkpoint
-    pretrained=False,
-    features_only=True,
-
-    
-)
+    raise ValueError(f"Unknown model type: {m_type}")

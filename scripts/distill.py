@@ -1,7 +1,9 @@
-"""Knowledge distillation & comparison CLI entry point for Space_DP.
+"""Knowledge distillation CLI entry point for Kaggle xView.
 
 Usage:
-    python scripts/distill.py --config config/config.yaml
+    python scripts/distill.py --pipeline yolo_to_mobilenet
+    python scripts/distill.py --pipeline dino_to_student
+    python scripts/distill.py --pipeline all
 """
 
 import argparse
@@ -10,133 +12,80 @@ import sys
 
 from torch.utils.data import DataLoader
 
-# Ensure repository root is on sys.path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from src.config import load_config
-from src.dataset import ChipDataset, load_local_split
-from src.distillation import compare_models, distill_model
-from src.models import MobileNet
-from src.utils import get_device, load_weights, seed_everything
-
-
-def _resolve_optional_path(path_str: str | None, project_root: Path) -> Path | None:
-    if not path_str:
-        return None
-    p = Path(path_str)
-    return p if p.is_absolute() else (project_root / p).resolve()
+from src.dataset import XViewVehicleDataset, load_xview_split
+from src.distillation import (
+    compare_models,
+    distill_dino_to_student,
+    distill_yolo_to_mobilenet,
+)
+from src.utils import get_device
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Space_DP Model Distillation Script")
+    parser = argparse.ArgumentParser(description="Space_DP Distillation Script (Kaggle xView)")
+    parser.add_argument("--config", type=str, default="config/config.yaml", help="Path to YAML config")
+    parser.add_argument("--data-config", dest="data_config", type=str, default=None, help="Optional xView YAML override")
     parser.add_argument(
-        "--config",
+        "--pipeline",
         type=str,
-        default="config/config.yaml",
-        help="Path to YAML configuration file (default: config/config.yaml)",
+        default="all",
+        choices=["yolo_to_mobilenet", "dino_to_student", "all"],
+        help="Distillation pipeline to run",
     )
+    parser.add_argument("--epochs", type=int, default=None, help="Optional epoch count override")
+    parser.add_argument("--max-samples", dest="max_samples", type=int, default=None, help="Cap samples per split (for fast tests)")
+    parser.add_argument("--save-dir", dest="save_dir", type=str, default=None, help="Optional base directory for new run folders")
     args = parser.parse_args()
 
     config = load_config(args.config)
-    seed_everything(int(config.get("system", {}).get("seed", 42)))
-    device = get_device(config.get("system", {}).get("device", "cuda"))
-    project_root = Path(config.get("_project_root", REPO_ROOT))
+    data_config = load_config(args.data_config) if args.data_config else None
+    save_dir = Path(args.save_dir) if args.save_dir else None
 
-    paths_cfg = config.get("paths", {})
-    splits_cfg = paths_cfg.get("splits", {})
-    ds_cfg = config.get("dataset", {})
-    train_cfg = config.get("training", {})
-    eval_cfg = config.get("evaluation", {})
-    dl_cfg = train_cfg.get("dataloader", {})
-    mb_cfg = config.get("model", {}).get("mobilenet", {})
-    dist_cfg = config.get("distillation", {})
+    cnn_student = None
+    vit_student = None
 
-    # 1. DataLoaders driven by config
-    dataset_root = paths_cfg.get("dataset_root", "DATASET_MIDTERM")
-    train_split = splits_cfg.get("train", {})
-    val_split = splits_cfg.get("val", {})
-
-    x_train, y_train = load_local_split(
-        dataset_root,
-        sequence_name=train_split.get("sequence_name", "training"),
-        type_img=train_split.get("img_type", "Chips"),
-        type_label=train_split.get("label_type", "Chips_label_"),
-    )
-    x_val, y_val = load_local_split(
-        dataset_root,
-        sequence_name=val_split.get("sequence_name", "validation"),
-        type_img=val_split.get("img_type", "Chips"),
-        type_label=val_split.get("label_type", "Chips_label_"),
-    )
-
-    num_workers = int(dl_cfg.get("num_workers", 2))
-    pin_memory = bool(dl_cfg.get("pin_memory", True))
-
-    train_dataset = ChipDataset(x_train, y_train, config=config)
-    train_loader = DataLoader(
-        train_dataset,
-        batch_size=int(train_cfg.get("batch_size", 16)),
-        shuffle=bool(dl_cfg.get("shuffle_train", True)),
-        num_workers=num_workers,
-        pin_memory=pin_memory,
-    )
-
-    val_dataset = ChipDataset(x_val, y_val, config=config) if len(x_val) > 0 else None
-    val_loader = (
-        DataLoader(
-            val_dataset,
-            batch_size=int(eval_cfg.get("batch_size", train_cfg.get("batch_size", 16))),
-            shuffle=bool(dl_cfg.get("shuffle_val", False)),
-            num_workers=num_workers,
-            pin_memory=pin_memory,
+    if args.pipeline in ("yolo_to_mobilenet", "all"):
+        cnn_student, _ = distill_yolo_to_mobilenet(
+            config=config,
+            data_config=data_config,
+            max_samples=args.max_samples,
+            epochs=args.epochs,
+            save_dir=save_dir,
         )
-        if val_dataset is not None
-        else None
-    )
 
-    # 2. Teacher & Student instantiated from config
-    num_classes = int(mb_cfg.get("num_classes", ds_cfg.get("num_classes", 16)))
-    in_channels = int(mb_cfg.get("in_channels", ds_cfg.get("in_channels", 3)))
-    dropout = float(mb_cfg.get("dropout", 0.3))
+    if args.pipeline in ("dino_to_student", "all"):
+        vit_student, _ = distill_dino_to_student(
+            config=config,
+            data_config=data_config,
+            max_samples=args.max_samples,
+            epochs=args.epochs,
+            save_dir=save_dir,
+        )
 
-    teacher_cfg = dist_cfg.get("teacher", {})
-    student_cfg = dist_cfg.get("student", {})
-
-    teacher = MobileNet(num_classes=num_classes, in_channels=in_channels, dropout=dropout).to(device)
-    teacher_weights = _resolve_optional_path(teacher_cfg.get("weights"), project_root)
-    if teacher_weights and teacher_weights.is_file():
-        teacher = load_weights(teacher, teacher_weights, device=device)
-        print(f"[Distill CLI] Teacher chargé depuis: {teacher_weights}")
-    else:
-        print(f"[Distill CLI] Aucun poids Teacher trouvé ({teacher_weights}), utilisation du modèle initialisé.")
-
-    student = MobileNet(num_classes=num_classes, in_channels=in_channels, dropout=dropout).to(device)
-    student_weights = _resolve_optional_path(student_cfg.get("weights"), project_root)
-    if student_weights and student_weights.is_file():
-        student = load_weights(student, student_weights, device=device)
-        print(f"[Distill CLI] Student initial chargé depuis: {student_weights}")
-
-    # 3. Distillation training & save
-    student_distilled, _ = distill_model(
-        config=config,
-        teacher=teacher,
-        student=student,
-        train_loader=train_loader,
-    )
-
-    # 4. Side-by-side comparison on validation split (fallback to train_loader if empty)
-    eval_loader = val_loader if val_loader is not None else train_loader
-    compare_models(
-        model1=teacher,
-        model2=student_distilled,
-        val_loader=eval_loader,
-        device=device,
-        config=config,
-        model1_name=str(teacher_cfg.get("name", "Teacher")),
-        model2_name=str(student_cfg.get("name", "Student Distillé")),
-    )
+    if args.pipeline == "all" and cnn_student is not None and vit_student is not None:
+        xview_cfg = data_config or load_config(config.get("xview", {}).get("data_yaml", "config/xview_yolo.yaml"))
+        img_size = int(config.get("xview", {}).get("img_size", 640))
+        val_paths, val_labels = load_xview_split(xview_cfg, "val", project_root=config.get("_project_root"), max_samples=args.max_samples)
+        val_loader = DataLoader(
+            XViewVehicleDataset(val_paths, val_labels, img_size=img_size),
+            batch_size=int(config.get("evaluation", {}).get("batch_size", 8)),
+            shuffle=False,
+            num_workers=int(config.get("evaluation", {}).get("num_workers", 2)),
+        )
+        compare_models(
+            model1=cnn_student,
+            model2=vit_student,
+            val_loader=val_loader,
+            device=get_device(config.get("system", {}).get("device", "cuda")),
+            target_class_idx=1,
+            model1_name="CNN <- YOLOv8",
+            model2_name="ViT <- DINOv2",
+        )
 
 
 if __name__ == "__main__":

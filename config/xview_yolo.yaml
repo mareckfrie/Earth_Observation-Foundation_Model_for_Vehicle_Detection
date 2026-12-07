@@ -1,0 +1,23 @@
+# Source Kaggle xView dataset. All selected road vehicle ids collapse into one class: `vehicle`.
+path: "DATASET_MIDTERM/kaggle/input/xview-yolo-dataset"
+train: "YOLO_cfg/train.txt"
+val: "YOLO_cfg/val.txt"
+test: "YOLO_cfg/test.txt"
+
+# Original xView road vehicle class id -> source name (all mapped to single class `vehicle`).
+vehicle_classes:
+  4: Passenger Vehicle
+  5: Small Car
+  6: Bus
+  7: Pickup Truck
+  8: Utility Truck
+  9: Truck
+  10: Cargo Truck
+  11: Truck Tractor w/ Box Trailer
+  12: Truck Tractor
+  13: Trailer
+  14: Truck Tractor w/ Flatbed Trailer
+  15: Truck Tractor w/ Liquid Tank
+  16: Crane Truck
+  39: Dump Truck
+  40: Haul Truck

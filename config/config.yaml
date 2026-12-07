@@ -1,223 +1,162 @@
 # ==============================================================================
-# Space_DP - Master Project Configuration
-# Satellite Object Detection & Distillation Pipeline (DOTA-v1.5 / SAR)
+# Space_DP - Master Project Configuration (Kaggle xView — Single `vehicle` Class @ 640x640)
 # ==============================================================================
 
 project:
   name: "Space_DP"
-  version: "0.1.0"
-  description: "Vehicle and Large Vehicle Detection in Earth Observation Satellite Imagery"
+  version: "0.3.0"
   seed: 42
 
-# ------------------------------------------------------------------------------
-# System & Hardware Settings
-# ------------------------------------------------------------------------------
 system:
-  device: "cuda"            # "cuda" (preferred) or "cpu"
+  device: "cuda"
   seed: 42
-  deterministic: true
-  benchmark: true
 
-# ------------------------------------------------------------------------------
-# File System Paths (resolved relative to repository root)
-# ------------------------------------------------------------------------------
 paths:
   dataset_root: "DATASET_MIDTERM"
   checkpoints_dir: "checkpoints"
   outputs_dir: "outputs"
   logs_dir: "logs"
-  legacy_checkpoints_dir: "Saving_CNN_Baseline"
 
-  splits:
-    train:
-      sequence_name: "training"
-      img_type: "Chips"
-      label_type: "Chips_label_"
-      raw_img_type: "Images"
-      raw_label_type: "labelTxt-"
-    val:
-      sequence_name: "validation"
-      img_type: "Chips"
-      label_type: "Chips_label_"
-      raw_img_type: "Images"
-      raw_label_type: "labelTxt-"
-    test:
-      sequence_name: "test"
-      img_type: "Chips"
-      label_type: "Chips_label_"
-      raw_img_type: "Images"
-      raw_label_type: "labelTxt-"
+xview:
+  data_yaml: "config/xview_yolo.yaml"
+  img_size: 640                 # Unified native xView chip size (640x640 everywhere)
+  target_class_name: "vehicle"
 
-# ------------------------------------------------------------------------------
-# Data Preprocessing & Chipping Parameters
-# ------------------------------------------------------------------------------
-preprocessing:
-  chip_size: 512            # Chip dimensions matching DATASET_MIDTERM chips
-  overlap: 0.4              # 40% overlap between adjacent chips
-  stride: 153               # Computed: int(chip_size * (1 - overlap))
-  bbox_chip_size: 512
-  pattern: "_x(-?\\d+)_y(-?\\d+)"
-  yolo_export_dir: "DATASET_MIDTERM/yolo_dataset"
-
-# ------------------------------------------------------------------------------
-# Dataset & DataLoader Parameters
-# ------------------------------------------------------------------------------
-dataset:
-  tensor_size: [512, 512]   # [height, width] fed into MobileNet (padded/resized)
-  in_channels: 3            # RGB channels (first 3 channels of GeoTIFF/PNG)
-  normalization_factor: 255.0
-
-  # Target class(es) for detection / weighting
-  class_selected: "large-vehicle"
-  target_classes:
-    - "large-vehicle"
-    - "small-vehicle"
-  target_weight: 7.0        # Weight applied to chosen class(es) (loss & sampling)
-
-  # DOTA-v1.5 Class Vocabulary (15 original classes + background)
-  num_classes: 16
-  classes:
-    - "baseball-diamond"    # 0
-    - "basketball-court"    # 1
-    - "bridge"              # 2
-    - "ground-track-field"   # 3
-    - "harbor"              # 4
-    - "helicopter"          # 5
-    - "large-vehicle"        # 6 (target)
-    - "plane"               # 7
-    - "roundabout"          # 8
-    - "ship"                # 9
-    - "small-vehicle"       # 10
-    - "soccer-ball-field"   # 11
-    - "storage-tank"        # 12
-    - "swimming-pool"       # 13
-    - "tennis-court"        # 14
-    - "background"          # 15
-
-# ------------------------------------------------------------------------------
-# Model Selection & Architecture CNN part
-# Available choices: "mobilenet", "yolov8"
-# ------------------------------------------------------------------------------
+# ==============================================================================
+# Models (yolov8 | mobilenet | vit_teacher | vit_student)
+# ==============================================================================
 model:
-  type: "mobilenet"         # "mobilenet" or "yolov8"
+  type: "yolov8"
   teacher_name: "yolov8"
   student_name: "mobilenet"
 
-  mobilenet:
-    num_classes: 16
-    in_channels: 3
-    dropout: 0.3
-    stem_channels: 32
-    stem_stride: 2
-    head_channels: 512
-
   yolov8:
-    model_name: "yolov8n.pt"  # "yolov8n.pt", "yolov8s.pt", or path to custom weights
-    run_name: "yolov8_vehicle_run_v2"  # Output subfolder under checkpoints_dir
+    model_name: "yolov8n.pt"
+    run_name: "yolov8_vehicle"
     task: "detect"
-    imgsz: 512                # Training resolution
-    conf_threshold: 0.25
+    imgsz: 640
+    cls_loss_weight: "auto"     # Auto-computed from vehicle appearance rate (~1.29 on xView train)
+    conf_threshold: 0.3
     iou_threshold: 0.45
     target_classes:
-      - "large-vehicle"
-      - "small-vehicle"
-    target_class_weight: 7.0  # Sampling weight for chips containing chosen classes
-    mosaic: 0.0               # Disable 4-chip mosaic so chips stay intact
-    flipud: 0.5               # Vertical flip augmentation (valid for nadir satellite imagery)
-    hsv_h: 0.0                # Keep original satellite hue
-    hsv_s: 0.0                # Keep original satellite saturation
-    hsv_v: 0.0                # Keep original satellite brightness
-    yolo_data_yaml: "config/experiments/dota_yolo.yaml"
+      - "vehicle"
+    mosaic: 0.0
+    flipud: 0.5
+    hsv_h: 0.0
+    hsv_s: 0.0
+    hsv_v: 0.0
+    yolo_data_yaml: "config/xview_yolo.yaml"
 
-  Dino:
-    path_dino: "chekpoint0029_4scale_swin"
-    
+  mobilenet:
+    num_classes: 2              # 0 = background, 1 = vehicle
+    in_channels: 3
+    dropout: 0.3
+    width_mult: 1.0
 
+  vit_teacher:
+    backbone: "dinov2_vitb14_reg"
+    num_classes: 2              # 0 = background, 1 = vehicle
+    img_size: 640               # Auto-padded +4px to 644x644 (patch_size=14) without resizing
+    freeze_backbone: true
+    dropout: 0.1
 
-  ViTstudent: 
+  vit_student:
+    arch: "tiny_vit"            # "tiny_vit" (~252k params) or "dinov2_vits14_reg"
+    num_classes: 2              # 0 = background, 1 = vehicle
+    img_size: 640
+    patch_size: 16              # 16x16 patches match median xView vehicle size (14x13 px)
+    embed_dim: 64
+    depth: 3
+    num_heads: 4
+    dropout: 0.1
 
-
-
-
-
-
-# ------------------------------------------------------------------------------
-# Distillation Settings (CWD & Logit Distillation)
-# ------------------------------------------------------------------------------
-distillation:
-  enabled: false
-  epochs: 10
-  learning_rate: 0.001
-  temperature: 4.0
-  soft_target_loss_weight: 0.5 # Weight for soft logit KL-divergence loss
-  ce_loss_weight: 0.5          # Weight for ground truth CrossEntropy loss
-  alpha: 0.5                   # Balance weight
-  cwd_weight: 1.0              # Weight for Channel-Wise Distillation (CWD) feature loss
-  logit_weight: 0.5            # Weight for soft logit loss
-  save_filename: "student_distilled.pt"
-  teacher:
-    model_type: "mobilenet"
-    name: "Teacher"
-    weights: "checkpoints/best.pt"
-  student:
-    model_type: "mobilenet"
-    name: "Student Distillé"
-    weights: null
-
-# ------------------------------------------------------------------------------
-# Training Hyperparameters
-# ------------------------------------------------------------------------------
+# ==============================================================================
+# Separated Training Settings (Kaggle xView @ 640x640)
+# ==============================================================================
 training:
-  epochs: 15
-  batch_size: 16
-  learning_rate: 0.001       # 1e-3
-
-  optimizer:
-    name: "AdamW"
-    lr: 0.001
-    betas: [0.9, 0.999]
-    eps: 1.0e-08
+  yolov8:
+    epochs: 30
+    batch_size: 16
+    learning_rate: 0.001
+    optimizer: "AdamW"
     weight_decay: 0.0005
-
-  loss:
-    name: "CrossEntropyLoss"
-    weighted: true
-    target_class: "large-vehicle"
-    target_classes:
-      - "large-vehicle"
-      - "small-vehicle"
-    target_weight: 7.0
-
-  dataloader:
-    num_workers: 2
-    pin_memory: true
-    shuffle_train: true
-    shuffle_val: false
-    weighted_sampler: false
-
-  early_stopping:
-    enabled: true
     patience: 6
-    monitor: "val_loss"
-    mode: "min"
 
-# ------------------------------------------------------------------------------
-# Evaluation & Checkpoint Tracking
-# ------------------------------------------------------------------------------
+  mobilenet:
+    run_name: "mobilenet_xview"
+    img_size: 640
+    epochs: 15
+    batch_size: 8
+    learning_rate: 0.001
+    weight_decay: 0.0001
+    class_weight: "auto"        # Inverse-frequency weights [N/(2*N_neg), N/(2*N_pos)] (~[0.82, 1.29])
+    patience: 5
+    num_workers: 2
+
+  vit_teacher:
+    run_name: "vit_teacher_xview"
+    img_size: 640
+    epochs: 10
+    batch_size: 8
+    learning_rate: 0.0005
+    weight_decay: 0.0001
+    class_weight: "auto"
+    patience: 4
+    num_workers: 2
+
+  vit_student:
+    run_name: "vit_student_xview"
+    img_size: 640
+    epochs: 15
+    batch_size: 8
+    learning_rate: 0.001
+    weight_decay: 0.0001
+    class_weight: "auto"
+    patience: 5
+    num_workers: 2
+
+# ==============================================================================
+# Knowledge Distillation Pipelines (Kaggle xView @ 640x640)
+# ==============================================================================
+distillation:
+  yolo_to_mobilenet:
+    run_name: "cnn_from_yolov8"
+    teacher_weights: "auto"     # Auto-picks latest checkpoints/yolov8_vehicle*/weights/best.pt
+    teacher_img_size: 640
+    student_img_size: 640
+    epochs: 15
+    batch_size: 8
+    learning_rate: 0.001
+    temperature: 4.0
+    soft_target_loss_weight: 0.5
+    ce_loss_weight: 0.5
+    class_weight: "auto"
+    num_workers: 2
+    onnx_filename: "student_best.onnx"
+
+  dino_to_student:
+    run_name: "vit_from_foundation"
+    teacher_weights: "auto"     # Auto-picks latest checkpoints/vit_teacher_xview*/best.pt
+    student_img_size: 640
+    epochs: 15
+    batch_size: 8
+    learning_rate: 0.001
+    temperature: 4.0
+    soft_target_loss_weight: 0.5
+    ce_loss_weight: 0.5
+    class_weight: "auto"
+    num_workers: 2
+    onnx_filename: "student_best.onnx"
+
 evaluation:
-  batch_size: 16
-  metrics:
-    - "loss"
-    - "accuracy"
-    - "precision"
-    - "recall"
-    - "IoU"
-    - "f1"
+  img_size: 640
+  batch_size: 8
+  num_workers: 2
 
-checkpoint:
-  save_latest: true
-  save_best: true
-  save_config: true
-  monitor_metric: "val_loss"
-  mode: "min"
-  log_filename: "training_log.csv"
+# Legacy DOTA defaults (kept for notebooks)
+dataset:
+  tensor_size: [640, 640]
+  in_channels: 3
+  normalization_factor: 255.0
+  class_selected: "vehicle"
+  num_classes: 16
