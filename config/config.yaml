@@ -76,7 +76,7 @@ model:
 training:
   yolov8:
     epochs: 30
-    batch_size: 16
+    batch_size: 32
     learning_rate: 0.001
     optimizer: "AdamW"
     weight_decay: 0.0005
@@ -86,7 +86,7 @@ training:
     run_name: "mobilenet_xview"
     img_size: 640
     epochs: 15
-    batch_size: 8
+    batch_size: 32
     learning_rate: 0.001
     weight_decay: 0.0001
     class_weight: "auto"        # Inverse-frequency weights [N/(2*N_neg), N/(2*N_pos)] (~[0.82, 1.29])
@@ -96,8 +96,8 @@ training:
   vit_teacher:
     run_name: "vit_teacher_xview"
     img_size: 640
-    epochs: 10
-    batch_size: 8
+    epochs: 15
+    batch_size: 32
     learning_rate: 0.0005
     weight_decay: 0.0001
     class_weight: "auto"
@@ -108,7 +108,7 @@ training:
     run_name: "vit_student_xview"
     img_size: 640
     epochs: 15
-    batch_size: 8
+    batch_size: 32
     learning_rate: 0.001
     weight_decay: 0.0001
     class_weight: "auto"
