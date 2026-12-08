@@ -1,0 +1,157 @@
+{
+  "project": {
+    "name": "Space_DP",
+    "version": "0.3.0",
+    "seed": 42
+  },
+  "system": {
+    "device": "cuda",
+    "seed": 42
+  },
+  "paths": {
+    "dataset_root": "/home/marius/Documents/NTUT/NTUT/Space_DP/DATASET_MIDTERM",
+    "checkpoints_dir": "/home/marius/Documents/NTUT/NTUT/Space_DP/checkpoints",
+    "outputs_dir": "/home/marius/Documents/NTUT/NTUT/Space_DP/outputs",
+    "logs_dir": "/home/marius/Documents/NTUT/NTUT/Space_DP/logs"
+  },
+  "xview": {
+    "data_yaml": "config/xview_yolo.yaml",
+    "img_size": 640,
+    "target_class_name": "vehicle"
+  },
+  "model": {
+    "type": "yolov8",
+    "teacher_name": "yolov8",
+    "student_name": "mobilenet",
+    "yolov8": {
+      "model_name": "yolov8n.pt",
+      "run_name": "yolov8_vehicle",
+      "task": "detect",
+      "imgsz": 640,
+      "cls_loss_weight": "auto",
+      "conf_threshold": 0.3,
+      "iou_threshold": 0.45,
+      "target_classes": [
+        "vehicle"
+      ],
+      "mosaic": 0.0,
+      "flipud": 0.5,
+      "hsv_h": 0.0,
+      "hsv_s": 0.0,
+      "hsv_v": 0.0,
+      "yolo_data_yaml": "config/xview_yolo.yaml"
+    },
+    "mobilenet": {
+      "num_classes": 2,
+      "in_channels": 3,
+      "dropout": 0.3,
+      "width_mult": 1.0
+    },
+    "vit_teacher": {
+      "backbone": "dinov2_vitb14_reg",
+      "num_classes": 1,
+      "img_size": 640,
+      "unfreeze_last_blocks": 3,
+      "dropout": 0.1
+    },
+    "vit_student": {
+      "arch": "tiny_vit",
+      "num_classes": 1,
+      "img_size": 640,
+      "patch_size": 16,
+      "embed_dim": 64,
+      "depth": 3,
+      "num_heads": 4,
+      "dropout": 0.1
+    }
+  },
+  "training": {
+    "yolov8": {
+      "epochs": 30,
+      "batch_size": 8,
+      "learning_rate": 0.001,
+      "optimizer": "AdamW",
+      "weight_decay": 0.0005,
+      "patience": 6
+    },
+    "mobilenet": {
+      "run_name": "mobilenet_xview",
+      "img_size": 640,
+      "epochs": 15,
+      "batch_size": 8,
+      "learning_rate": 0.001,
+      "weight_decay": 0.0001,
+      "class_weight": "auto",
+      "patience": 5,
+      "num_workers": 2
+    },
+    "vit_teacher": {
+      "run_name": "vit_teacher_xview",
+      "img_size": 640,
+      "epochs": 15,
+      "batch_size": 8,
+      "learning_rate": 0.0001,
+      "weight_decay": 0.0001,
+      "patience": 4,
+      "num_workers": 2
+    },
+    "vit_student": {
+      "run_name": "vit_student_xview",
+      "img_size": 640,
+      "epochs": 15,
+      "batch_size": 8,
+      "learning_rate": 0.001,
+      "weight_decay": 0.0001,
+      "patience": 5,
+      "num_workers": 2
+    }
+  },
+  "distillation": {
+    "yolo_to_mobilenet": {
+      "run_name": "cnn_from_yolov8",
+      "teacher_weights": "auto",
+      "teacher_img_size": 640,
+      "student_img_size": 640,
+      "epochs": 15,
+      "batch_size": 8,
+      "learning_rate": 0.001,
+      "temperature": 4.0,
+      "soft_target_loss_weight": 0.5,
+      "ce_loss_weight": 0.5,
+      "class_weight": "auto",
+      "num_workers": 2,
+      "onnx_filename": "student_best.onnx"
+    },
+    "dino_to_student": {
+      "run_name": "vit_from_foundation",
+      "teacher_weights": "auto",
+      "student_img_size": 640,
+      "epochs": 15,
+      "batch_size": 8,
+      "learning_rate": 0.001,
+      "temperature": 4.0,
+      "soft_target_loss_weight": 0.5,
+      "ce_loss_weight": 0.5,
+      "class_weight": "auto",
+      "num_workers": 2,
+      "onnx_filename": "student_best.onnx"
+    }
+  },
+  "evaluation": {
+    "img_size": 640,
+    "batch_size": 8,
+    "num_workers": 2
+  },
+  "dataset": {
+    "tensor_size": [
+      640,
+      640
+    ],
+    "in_channels": 3,
+    "normalization_factor": 255.0,
+    "class_selected": "vehicle",
+    "num_classes": 16
+  },
+  "_project_root": "/home/marius/Documents/NTUT/NTUT/Space_DP",
+  "_config_path": "/home/marius/Documents/NTUT/NTUT/Space_DP/config/config.yaml"
+}

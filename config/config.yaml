@@ -55,16 +55,16 @@ model:
 
   vit_teacher:
     backbone: "dinov2_vitb14_reg"
-    num_classes: 2              # 0 = background, 1 = vehicle
+    num_classes: 1              # Single `vehicle` detection class
     img_size: 640               # Auto-padded +4px to 644x644 (patch_size=14) without resizing
-    freeze_backbone: true
+    unfreeze_last_blocks: 3     # Unfreeze last 3 transformer blocks + norm so DINOv2 adapts to xView
     dropout: 0.1
 
   vit_student:
-    arch: "tiny_vit"            # "tiny_vit" (~252k params) or "dinov2_vits14_reg"
-    num_classes: 2              # 0 = background, 1 = vehicle
+    arch: "tiny_vit"            # "tiny_vit" (~260k params, Arduino/ONNX-ready) or "dinov2_vits14_reg"
+    num_classes: 1              # Single `vehicle` detection class
     img_size: 640
-    patch_size: 16              # 16x16 patches match median xView vehicle size (14x13 px)
+    patch_size: 16              # 16x16 patches (40x40 grid) match median xView vehicle size
     embed_dim: 64
     depth: 3
     num_heads: 4
@@ -76,7 +76,7 @@ model:
 training:
   yolov8:
     epochs: 30
-    batch_size: 32
+    batch_size: 8
     learning_rate: 0.001
     optimizer: "AdamW"
     weight_decay: 0.0005
@@ -86,7 +86,7 @@ training:
     run_name: "mobilenet_xview"
     img_size: 640
     epochs: 15
-    batch_size: 32
+    batch_size: 8
     learning_rate: 0.001
     weight_decay: 0.0001
     class_weight: "auto"        # Inverse-frequency weights [N/(2*N_neg), N/(2*N_pos)] (~[0.82, 1.29])
@@ -97,10 +97,9 @@ training:
     run_name: "vit_teacher_xview"
     img_size: 640
     epochs: 15
-    batch_size: 32
-    learning_rate: 0.0005
+    batch_size: 8
+    learning_rate: 0.0001
     weight_decay: 0.0001
-    class_weight: "auto"
     patience: 4
     num_workers: 2
 
@@ -108,10 +107,9 @@ training:
     run_name: "vit_student_xview"
     img_size: 640
     epochs: 15
-    batch_size: 32
+    batch_size: 8
     learning_rate: 0.001
     weight_decay: 0.0001
-    class_weight: "auto"
     patience: 5
     num_workers: 2
 

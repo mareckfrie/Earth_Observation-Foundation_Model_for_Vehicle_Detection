@@ -10,20 +10,12 @@ import argparse
 from pathlib import Path
 import sys
 
-from torch.utils.data import DataLoader
-
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from src.config import load_config
-from src.dataset import XViewVehicleDataset, load_xview_split
-from src.distillation import (
-    compare_models,
-    distill_dino_to_student,
-    distill_yolo_to_mobilenet,
-)
-from src.utils import get_device
+from src.distillation import distill_dino_to_student, distill_yolo_to_mobilenet
 
 
 def main() -> None:
@@ -46,11 +38,10 @@ def main() -> None:
     data_config = load_config(args.data_config) if args.data_config else None
     save_dir = Path(args.save_dir) if args.save_dir else None
 
-    cnn_student = None
-    vit_student = None
+    cnn_metrics, vit_metrics = None, None
 
     if args.pipeline in ("yolo_to_mobilenet", "all"):
-        cnn_student, _ = distill_yolo_to_mobilenet(
+        _, cnn_metrics = distill_yolo_to_mobilenet(
             config=config,
             data_config=data_config,
             max_samples=args.max_samples,
@@ -59,7 +50,7 @@ def main() -> None:
         )
 
     if args.pipeline in ("dino_to_student", "all"):
-        vit_student, _ = distill_dino_to_student(
+        _, vit_metrics = distill_dino_to_student(
             config=config,
             data_config=data_config,
             max_samples=args.max_samples,
@@ -67,25 +58,10 @@ def main() -> None:
             save_dir=save_dir,
         )
 
-    if args.pipeline == "all" and cnn_student is not None and vit_student is not None:
-        xview_cfg = data_config or load_config(config.get("xview", {}).get("data_yaml", "config/xview_yolo.yaml"))
-        img_size = int(config.get("xview", {}).get("img_size", 640))
-        val_paths, val_labels = load_xview_split(xview_cfg, "val", project_root=config.get("_project_root"), max_samples=args.max_samples)
-        val_loader = DataLoader(
-            XViewVehicleDataset(val_paths, val_labels, img_size=img_size),
-            batch_size=int(config.get("evaluation", {}).get("batch_size", 8)),
-            shuffle=False,
-            num_workers=int(config.get("evaluation", {}).get("num_workers", 2)),
-        )
-        compare_models(
-            model1=cnn_student,
-            model2=vit_student,
-            val_loader=val_loader,
-            device=get_device(config.get("system", {}).get("device", "cuda")),
-            target_class_idx=1,
-            model1_name="CNN <- YOLOv8",
-            model2_name="ViT <- DINOv2",
-        )
+    if args.pipeline == "all" and cnn_metrics and vit_metrics:
+        print("=== Distilled Students Summary ===")
+        print(f"CNN <- YOLOv8  | F1={cnn_metrics.get('f1', 0.0):.2%} | Acc={cnn_metrics.get('accuracy', 0.0):.2%} | ONNX={cnn_metrics.get('onnx_path')}")
+        print(f"ViT <- DINOv2  | mAP50={vit_metrics.get('map50', 0.0):.2%} | mAP95={vit_metrics.get('map95', 0.0):.2%} | ONNX={vit_metrics.get('onnx_path')}")
 
 
 if __name__ == "__main__":

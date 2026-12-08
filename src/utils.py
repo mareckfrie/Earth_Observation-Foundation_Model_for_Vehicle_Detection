@@ -9,7 +9,6 @@ import random
 import shutil
 from typing import Any, Dict, List, Optional, Tuple, Union
 
-import shutil
 import matplotlib.patches as patches
 import matplotlib.pyplot as plt
 import numpy as np
@@ -88,6 +87,93 @@ def compute_classification_metrics(
         "fn": int(fn),
         "tn": int(tn),
     }
+
+
+def _average_precision(recalls: np.ndarray, precisions: np.ndarray) -> float:
+    """Compute COCO/VOC continuous area under the precision-recall curve."""
+    mrec = np.concatenate(([0.0], recalls, [1.0]))
+    mpre = np.concatenate(([1.0], precisions, [0.0]))
+    for i in range(mpre.size - 1, 0, -1):
+        mpre[i - 1] = max(mpre[i - 1], mpre[i])
+    idx = np.where(mrec[1:] != mrec[:-1])[0]
+    return float(np.sum((mrec[idx + 1] - mrec[idx]) * mpre[idx + 1]))
+
+
+def compute_detection_map(
+    pred_boxes: List[torch.Tensor],
+    pred_scores: List[torch.Tensor],
+    gt_boxes: List[torch.Tensor],
+) -> Dict[str, float]:
+    """Compute single-class object detection mAP@50 and mAP@50-95 (mAP95)."""
+    from torchvision.ops import box_iou
+
+    total_gt = sum(int(g.shape[0]) for g in gt_boxes)
+    if total_gt == 0:
+        return {"map50": 0.0, "map95": 0.0}
+
+    all_img_idx, all_scores, all_boxes = [], [], []
+    for img_i, (boxes, scores) in enumerate(zip(pred_boxes, pred_scores)):
+        if boxes.numel() == 0:
+            continue
+        all_img_idx.append(torch.full((boxes.shape[0],), img_i, dtype=torch.long))
+        all_scores.append(scores.detach().cpu())
+        all_boxes.append(boxes.detach().cpu())
+
+    if not all_scores:
+        return {"map50": 0.0, "map95": 0.0}
+
+    cat_img = torch.cat(all_img_idx)
+    cat_scores = torch.cat(all_scores)
+    cat_boxes = torch.cat(all_boxes)
+    order = torch.argsort(cat_scores, descending=True)
+    cat_img = cat_img[order]
+    cat_boxes = cat_boxes[order]
+
+    # Precompute IoU of each image's sorted predictions against its GT boxes once
+    gt_cpu = [g.detach().cpu() for g in gt_boxes]
+    ious_per_img: Dict[int, torch.Tensor] = {}
+    img_pred_pos: Dict[int, List[int]] = {}
+    for rank, img_i in enumerate(cat_img.tolist()):
+        img_pred_pos.setdefault(img_i, []).append(rank)
+    for img_i, ranks in img_pred_pos.items():
+        if gt_cpu[img_i].numel() > 0:
+            ious_per_img[img_i] = box_iou(cat_boxes[ranks], gt_cpu[img_i])
+
+    # Map global rank -> local row index in ious_per_img[img_i]
+    local_row = [0] * len(cat_img)
+    for ranks in img_pred_pos.values():
+        for row_idx, r in enumerate(ranks):
+            local_row[r] = row_idx
+
+    thresholds = [0.50 + 0.05 * k for k in range(10)]
+    aps: List[float] = []
+    n_preds = len(cat_img)
+
+    for thr in thresholds:
+        tp = np.zeros(n_preds, dtype=np.float32)
+        fp = np.zeros(n_preds, dtype=np.float32)
+        matched = {img_i: np.zeros(gt_cpu[img_i].shape[0], dtype=bool) for img_i in range(len(gt_cpu))}
+
+        for rank, img_i in enumerate(cat_img.tolist()):
+            iou_mat = ious_per_img.get(img_i)
+            if iou_mat is None:
+                fp[rank] = 1.0
+                continue
+            row = iou_mat[local_row[rank]]
+            best_gt = int(torch.argmax(row).item())
+            if float(row[best_gt].item()) >= thr and not matched[img_i][best_gt]:
+                matched[img_i][best_gt] = True
+                tp[rank] = 1.0
+            else:
+                fp[rank] = 1.0
+
+        tp_cum = np.cumsum(tp)
+        fp_cum = np.cumsum(fp)
+        recalls = tp_cum / float(total_gt)
+        precisions = tp_cum / np.maximum(tp_cum + fp_cum, 1e-9)
+        aps.append(_average_precision(recalls, precisions))
+
+    return {"map50": aps[0], "map95": float(np.mean(aps))}
 
 
 def show_png(png_path: Union[str, Path], txt_path: Optional[Union[str, Path]] = None, ax: Optional[plt.Axes] = None) -> None:
@@ -191,6 +277,8 @@ def plot_training_history(
         "train_f1": ("F1-Score", "coral"),
         "val_acc": ("Val Acc", "limegreen"),
         "val_f1": ("Val F1", "darkorange"),
+        "map50": ("mAP50", "teal"),
+        "map95": ("mAP50-95", "darkorange"),
     }
     for key, (label, color) in metric_colors.items():
         if key in history and len(history[key]) == len(epochs):

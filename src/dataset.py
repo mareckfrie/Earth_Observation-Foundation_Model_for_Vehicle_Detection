@@ -151,6 +151,104 @@ class XViewVehicleDataset(Dataset):
 XViewTruckDataset = XViewVehicleDataset
 
 
+def load_xview_detection_split(
+    data_config: Dict[str, Any],
+    split: str = "train",
+    project_root: Optional[Union[str, Path]] = None,
+    max_samples: Optional[int] = None,
+) -> Tuple[List[Path], List[np.ndarray]]:
+    """Load xView image paths and normalized [x1, y1, x2, y2] vehicle boxes per image."""
+    xview_root = resolve_xview_root(data_config, project_root=project_root)
+    manifest = data_config.get(split)
+    if not manifest:
+        raise ValueError(f"Split '{split}' not defined in xView data config.")
+
+    manifest_path = Path(manifest) if Path(manifest).is_absolute() else xview_root / manifest
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"xView {split} manifest not found: {manifest_path}")
+
+    vehicle_ids = get_xview_vehicle_ids(data_config)
+    image_paths: List[Path] = []
+    boxes_list: List[np.ndarray] = []
+
+    for line in manifest_path.read_text(encoding="utf-8").splitlines():
+        entry = line.strip()
+        if not entry:
+            continue
+        img_path = resolve_xview_image_path(entry, xview_root)
+        if not img_path.is_file():
+            continue
+
+        txt_path = img_path.with_suffix(".txt")
+        boxes = []
+        if txt_path.is_file():
+            for row in txt_path.read_text(encoding="utf-8").splitlines():
+                vals = row.split()
+                if len(vals) == 5 and int(vals[0]) in vehicle_ids:
+                    xc, yc, bw, bh = map(float, vals[1:])
+                    x1 = max(0.0, min(1.0, xc - bw / 2.0))
+                    y1 = max(0.0, min(1.0, yc - bh / 2.0))
+                    x2 = max(0.0, min(1.0, xc + bw / 2.0))
+                    y2 = max(0.0, min(1.0, yc + bh / 2.0))
+                    if x2 > x1 and y2 > y1:
+                        boxes.append([x1, y1, x2, y2])
+
+        image_paths.append(img_path)
+        boxes_list.append(np.array(boxes, dtype=np.float32) if boxes else np.zeros((0, 4), dtype=np.float32))
+        if max_samples is not None and len(image_paths) >= max_samples:
+            break
+
+    return image_paths, boxes_list
+
+
+class XViewDetectionDataset(Dataset):
+    """PyTorch Dataset returning 640x640 RGB [0, 1] tensors and aligned [N, 4] xyxy boxes in [0, 1]."""
+
+    def __init__(
+        self,
+        image_paths: Sequence[Union[str, Path]],
+        boxes_list: Sequence[np.ndarray],
+        img_size: int = 640,
+    ) -> None:
+        self.image_paths = [Path(p) for p in image_paths]
+        self.boxes_list = list(boxes_list)
+        self.img_size = int(img_size)
+
+    def __len__(self) -> int:
+        return len(self.image_paths)
+
+    def __getitem__(self, index: int) -> Tuple[torch.Tensor, torch.Tensor]:
+        s = self.img_size
+        boxes = self.boxes_list[index].copy()
+
+        with Image.open(self.image_paths[index]) as img:
+            img = img.convert("RGB")
+            w, h = img.size
+            if (h, w) == (s, s):
+                arr = np.asarray(img, dtype=np.float32) / 255.0
+            elif h <= s and w <= s:
+                canvas = np.zeros((s, s, 3), dtype=np.float32)
+                canvas[:h, :w, :] = np.asarray(img, dtype=np.float32) / 255.0
+                arr = canvas
+                if len(boxes) > 0:
+                    boxes[:, [0, 2]] *= w / float(s)
+                    boxes[:, [1, 3]] *= h / float(s)
+            else:
+                img = img.resize((s, s), Image.BILINEAR)
+                arr = np.asarray(img, dtype=np.float32) / 255.0
+
+        x = torch.from_numpy(arr).permute(2, 0, 1).contiguous()
+        y = torch.from_numpy(boxes)
+        return x, y
+
+
+def xview_detection_collate(batch: Sequence[Tuple[torch.Tensor, torch.Tensor]]) -> Tuple[torch.Tensor, List[torch.Tensor]]:
+    """Collate function stacking images (B, 3, H, W) while keeping variable-length box lists."""
+    images = torch.stack([b[0] for b in batch], dim=0)
+    targets = [b[1] for b in batch]
+    return images, targets
+
+
 # ==============================================================================
 # 2. Legacy DOTA Chip Dataset (kept for notebooks)
 # ==============================================================================

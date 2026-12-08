@@ -15,14 +15,17 @@ import yaml
 
 from src.config import load_config
 from src.dataset import (
+    XViewDetectionDataset,
     XViewVehicleDataset,
     get_xview_vehicle_ids,
+    load_xview_detection_split,
     load_xview_split,
     resolve_xview_image_path,
     resolve_xview_root,
+    xview_detection_collate,
 )
-from src.distillation import evaluate_model
-from src.models import YOLOv8Detector, build_model
+from src.distillation import evaluate_model, evaluate_vit_detector
+from src.models import YOLOv8Detector, build_model, compute_vit_detection_loss
 from src.utils import (
     compute_balanced_class_weights,
     compute_classification_metrics,
@@ -96,8 +99,10 @@ def train_one_epoch(
     model.train()
     total_loss = 0.0
     all_preds, all_targets = [], []
+    n_batches = len(dataloader)
+    log_every = max(1, n_batches // 5)
 
-    for x_batch, y_batch in dataloader:
+    for step, (x_batch, y_batch) in enumerate(dataloader, start=1):
         x_batch, y_batch = x_batch.to(device), y_batch.to(device)
         optimizer.zero_grad()
         output = model(x_batch)
@@ -108,6 +113,9 @@ def train_one_epoch(
         total_loss += loss.item() * x_batch.size(0)
         all_preds.append(output.argmax(dim=1).detach().cpu())
         all_targets.append(y_batch.detach().cpu())
+
+        if step % log_every == 0 or step == n_batches:
+            print(f"  [batch {step}/{n_batches}] loss={loss.item():.4f}", flush=True)
 
     n_samples = len(dataloader.dataset)
     mean_loss = total_loss / n_samples if n_samples > 0 else 0.0
@@ -395,10 +403,11 @@ def train_vit(
     epochs: Optional[int] = None,
     save_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Train/fine-tune ViT teacher (DINOv2) or ViT student (TinyViT) on Kaggle xView."""
+    """Train/fine-tune ViT bbox detector (DINOv2 with last 3 blocks unfrozen, or TinyViT) with mAP50/mAP95."""
     seed_everything(int(config.get("system", {}).get("seed", 42)))
     device = get_device(config.get("system", {}).get("device", "cuda"))
     data_config = _get_xview_config(config, data_config)
+    root = config.get("_project_root")
 
     model_type = "vit_teacher" if role == "teacher" else "vit_student"
     cfg = config.get("training", {}).get(model_type, {})
@@ -406,54 +415,141 @@ def train_vit(
 
     img_size = int(cfg.get("img_size", config.get("xview", {}).get("img_size", 640)))
     batch_size = int(cfg.get("batch_size", 8))
-    lr = float(cfg.get("learning_rate", 5e-4 if role == "teacher" else 1e-3))
+    lr = float(cfg.get("learning_rate", 1e-4 if role == "teacher" else 1e-3))
     weight_decay = float(cfg.get("weight_decay", 1e-4))
-    n_epochs = int(epochs if epochs is not None else cfg.get("epochs", 10))
+    n_epochs = int(epochs if epochs is not None else cfg.get("epochs", 15))
     patience = int(cfg.get("patience", 4))
     run_name = str(cfg.get("run_name", f"{model_type}_xview"))
+    num_workers = int(cfg.get("num_workers", 2))
 
-    train_loader, val_loader, train_labels = _make_xview_loaders(
-        config,
-        data_config,
-        img_size=img_size,
+    train_paths, train_boxes = load_xview_detection_split(data_config, "train", project_root=root, max_samples=max_samples)
+    val_paths, val_boxes = load_xview_detection_split(data_config, "val", project_root=root, max_samples=max_samples)
+    n_train_boxes = sum(len(b) for b in train_boxes)
+    n_val_boxes = sum(len(b) for b in val_boxes)
+    print(
+        f"[xView Det] Train: {len(train_paths)} imgs ({n_train_boxes} boxes) | "
+        f"Val: {len(val_paths)} imgs ({n_val_boxes} boxes) | chip={img_size}x{img_size}",
+        flush=True,
+    )
+
+    train_loader = DataLoader(
+        XViewDetectionDataset(train_paths, train_boxes, img_size=img_size),
         batch_size=batch_size,
-        num_workers=int(cfg.get("num_workers", 2)),
-        max_samples=max_samples,
+        shuffle=True,
+        num_workers=num_workers,
+        pin_memory=True,
+        collate_fn=xview_detection_collate,
+    )
+    val_loader = DataLoader(
+        XViewDetectionDataset(val_paths, val_boxes, img_size=img_size),
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        pin_memory=True,
+        collate_fn=xview_detection_collate,
     )
 
     model = build_model(config, device=device, model_type=model_type)
     trainable = [p for p in model.parameters() if p.requires_grad]
-    class_weights = compute_balanced_class_weights(train_labels, device, override=cfg.get("class_weight", "auto"))
+    unfrozen = getattr(model, "unfreeze_last_blocks", 0)
     print(
         f"[{model_type}] Device={device} | Params={sum(p.numel() for p in model.parameters()):,} "
-        f"(trainable={sum(p.numel() for p in trainable):,}) | "
-        f"loss_weights=[bg={class_weights[0]:.3f}, vehicle={class_weights[1]:.3f}] | lr={lr} | epochs={n_epochs}"
+        f"(trainable={sum(p.numel() for p in trainable):,}, unfrozen_blocks={unfrozen}) | lr={lr} | epochs={n_epochs}",
+        flush=True,
     )
 
-    loss_fn = nn.CrossEntropyLoss(weight=class_weights)
     optimizer = torch.optim.AdamW(trainable, lr=lr, weight_decay=weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, n_epochs))
+    scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
+    grid_scale = float(getattr(model, "grid_scale", 1.0))
 
     base_ckpt_dir = Path(save_dir) if save_dir else Path(paths_cfg.get("checkpoints_dir", "checkpoints"))
     ckpt_dir = create_run_dir(base_ckpt_dir, run_name)
-    out_dir = Path(paths_cfg.get("outputs_dir", "outputs"))
-    print(f"[{model_type}] Run directory: {ckpt_dir}")
+    print(f"[{model_type}] Run directory: {ckpt_dir}", flush=True)
 
-    return _run_classification_loop(
-        model=model,
-        train_loader=train_loader,
-        val_loader=val_loader,
-        loss_fn=loss_fn,
-        optimizer=optimizer,
-        device=device,
-        epochs=n_epochs,
-        patience=patience,
-        checkpoints_dir=ckpt_dir,
-        outputs_dir=out_dir,
-        config=config,
-        tag=ckpt_dir.name,
-        scheduler=scheduler,
-    )
+    history: Dict[str, List[float]] = {k: [] for k in ("train_loss", "val_loss", "map50", "map95")}
+    best_score = (-1.0, -1.0, float("-inf"))
+    best_val_loss = float("inf")
+    wait = 0
+    n_batches = len(train_loader)
+    log_every = max(1, n_batches // 5)
+
+    for epoch in range(1, n_epochs + 1):
+        model.train()
+        running_loss = 0.0
+        did_step = False
+        for step, (images, targets) in enumerate(train_loader, start=1):
+            images = images.to(device)
+            optimizer.zero_grad()
+
+            with torch.amp.autocast("cuda", enabled=device.type == "cuda"):
+                pred_map = model(images)
+                loss, parts = compute_vit_detection_loss(pred_map, targets, grid_scale=grid_scale)
+
+            scale_before = scaler.get_scale()
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(trainable, max_norm=10.0)
+            scaler.step(optimizer)
+            scaler.update()
+            if not scaler.is_enabled() or scaler.get_scale() >= scale_before:
+                did_step = True
+
+            running_loss += float(loss.item()) * images.size(0)
+            if step % log_every == 0 or step == n_batches:
+                print(
+                    f"  [batch {step}/{n_batches}] loss={loss.item():.4f} "
+                    f"(obj={parts['loss_obj']:.3f}, box={parts['loss_box']:.3f})",
+                    flush=True,
+                )
+
+        train_loss = running_loss / max(1, len(train_loader.dataset))
+        vm = evaluate_vit_detector(model, val_loader, device)
+        if did_step:
+            scheduler.step()
+
+        history["train_loss"].append(train_loss)
+        history["val_loss"].append(vm["loss"])
+        history["map50"].append(vm["map50"])
+        history["map95"].append(vm["map95"])
+
+        score = (vm["map95"], vm["map50"], -vm["loss"])
+        is_best = score > best_score
+        if is_best:
+            best_score = score
+            best_val_loss = vm["loss"]
+            wait = 0
+        else:
+            wait += 1
+
+        print(
+            f"[{ckpt_dir.name}] Epoch {epoch:02d}/{n_epochs:02d} | "
+            f"Train Loss: {train_loss:.4f} | Val Loss: {vm['loss']:.4f} | "
+            f"mAP50: {vm['map50']:.2%} | mAP95: {vm['map95']:.2%}",
+            flush=True,
+        )
+
+        save_checkpoint(
+            model,
+            optimizer,
+            epoch,
+            {"train_loss": train_loss, "val_loss": vm["loss"], "map50": vm["map50"], "map95": vm["map95"]},
+            ckpt_dir,
+            config=config,
+            is_best=is_best,
+        )
+
+        if patience > 0 and wait >= patience:
+            print(f"[{ckpt_dir.name}] Early stopping at epoch {epoch}.")
+            break
+
+    plot_training_history(history, save_path=ckpt_dir / "training_curves.png", show_plot=False)
+    return {
+        "checkpoints_dir": str(ckpt_dir),
+        "best_checkpoint": str(ckpt_dir / "best.pt"),
+        "best_val_loss": best_val_loss,
+        "history": history,
+    }
 
 
 # ==============================================================================

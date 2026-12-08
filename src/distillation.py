@@ -10,11 +10,23 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
 from src.config import load_config
-from src.dataset import XViewVehicleDataset, load_xview_split
-from src.models import YOLOv8Detector, build_model
+from src.dataset import (
+    XViewDetectionDataset,
+    XViewVehicleDataset,
+    load_xview_detection_split,
+    load_xview_split,
+    xview_detection_collate,
+)
+from src.models import (
+    YOLOv8Detector,
+    build_model,
+    compute_vit_detection_loss,
+    decode_vit_boxes,
+)
 from src.utils import (
     compute_balanced_class_weights,
     compute_classification_metrics,
+    compute_detection_map,
     create_run_dir,
     export_onnx,
     find_latest_checkpoint,
@@ -24,10 +36,10 @@ from src.utils import (
 )
 
 
-def _resolve_teacher_path(path_or_auto: Optional[str], root: Path, checkpoints_dir: Path, pattern: str) -> Optional[Path]:
-    if not path_or_auto or str(path_or_auto).lower() == "auto":
+def _resolve_teacher_path(path_str: Optional[str], root: Path, checkpoints_dir: Path, pattern: str) -> Optional[Path]:
+    if not path_str or str(path_str).lower() == "auto":
         return find_latest_checkpoint(checkpoints_dir, pattern)
-    p = Path(path_or_auto)
+    p = Path(path_str)
     return p if p.is_absolute() else (root / p).resolve()
 
 
@@ -70,7 +82,7 @@ def _make_xview_distill_loaders(
 
 
 # ==============================================================================
-# 1. Core Knowledge Distillation Loop (Saves New Run + Exports Best Epoch to ONNX)
+# 1. Core Classification Distillation Loop (YOLO -> MobileNet)
 # ==============================================================================
 
 def knowledge_distillation(
@@ -92,7 +104,7 @@ def knowledge_distillation(
     config: Optional[Dict[str, Any]] = None,
     tag: str = "Distill",
 ) -> Tuple[nn.Module, Dict[str, Any]]:
-    """Train a student model via KL soft-logit distillation + balanced CE, saving best.pt & ONNX."""
+    """Train a classifier student via KL soft-logit distillation + balanced CE, saving best.pt & ONNX."""
     ce_loss = nn.CrossEntropyLoss(weight=class_weights.to(device) if class_weights is not None else None)
     optimizer = torch.optim.AdamW(student.parameters(), lr=learning_rate, weight_decay=1e-4)
 
@@ -139,12 +151,13 @@ def knowledge_distillation(
             print(
                 f"[{tag}] Epoch {epoch:02d}/{epochs:02d} | "
                 f"Train Loss: {tm['loss']:.4f} F1: {tm['f1']:.2%} | "
-                f"Val Loss: {vm['loss']:.4f} Acc: {vm['accuracy']:.2%} F1: {vm['f1']:.2%} IoU: {vm['iou']:.2%}"
+                f"Val Loss: {vm['loss']:.4f} Acc: {vm['accuracy']:.2%} F1: {vm['f1']:.2%} IoU: {vm['iou']:.2%}",
+                flush=True,
             )
             current_metrics = vm
         else:
             score = (tm["f1"], -tm["loss"])
-            print(f"[{tag}] Epoch {epoch:02d}/{epochs:02d} | Loss: {tm['loss']:.4f} Acc: {tm['accuracy']:.2%} F1: {tm['f1']:.2%}")
+            print(f"[{tag}] Epoch {epoch:02d}/{epochs:02d} | Loss: {tm['loss']:.4f} Acc: {tm['accuracy']:.2%} F1: {tm['f1']:.2%}", flush=True)
             current_metrics = tm
 
         if score > best_score:
@@ -153,7 +166,6 @@ def knowledge_distillation(
             best_state = copy.deepcopy(student.state_dict())
             best_metrics = current_metrics
 
-    # Restore exact best epoch weights before saving & ONNX export
     student.load_state_dict(best_state)
     best_metrics = dict(best_metrics)
     best_metrics["best_epoch"] = best_epoch
@@ -268,8 +280,55 @@ def distill_yolo_to_mobilenet(
 
 
 # ==============================================================================
-# 3. Pipeline 2: DINOv2 Teacher -> ViT Student (Kaggle xView @ 640x640)
+# 3. Pipeline 2: DINOv2 Detector -> ViT Detector Student (mAP50 & mAP95)
 # ==============================================================================
+
+def evaluate_vit_detector(
+    model: nn.Module,
+    dataloader: DataLoader,
+    device: torch.device,
+    conf_threshold: float = 0.01,
+) -> Dict[str, float]:
+    """Evaluate a ViT bbox detector on a DataLoader and return loss, mAP50, and mAP95."""
+    model.eval()
+    grid_scale = float(getattr(model, "grid_scale", 1.0))
+    total_loss = 0.0
+    all_pred_boxes: List[torch.Tensor] = []
+    all_pred_scores: List[torch.Tensor] = []
+    all_gt_boxes: List[torch.Tensor] = []
+
+    with torch.no_grad():
+        for images, targets in dataloader:
+            images = images.to(device)
+            pred_map = model(images)
+            loss, _ = compute_vit_detection_loss(pred_map, targets, grid_scale=grid_scale)
+            total_loss += float(loss.item()) * images.size(0)
+
+            boxes_b, scores_b = decode_vit_boxes(pred_map, grid_scale=grid_scale, conf_threshold=conf_threshold)
+            all_pred_boxes.extend(boxes_b)
+            all_pred_scores.extend(scores_b)
+            all_gt_boxes.extend(targets)
+
+    map_metrics = compute_detection_map(all_pred_boxes, all_pred_scores, all_gt_boxes)
+    n_samples = len(dataloader.dataset)
+    return {
+        "loss": total_loss / n_samples if n_samples > 0 else 0.0,
+        "map50": map_metrics["map50"],
+        "map95": map_metrics["map95"],
+    }
+
+
+def _align_teacher_map(teacher_map: torch.Tensor, target_hw: Tuple[int, int], grid_scale: float) -> torch.Tensor:
+    """Crop padded teacher margin if needed and resize dense map to student's grid (H_g, W_g)."""
+    if grid_scale < 1.0:
+        h_t, w_t = teacher_map.shape[-2:]
+        keep_h = max(1, int(round(h_t * grid_scale)))
+        keep_w = max(1, int(round(w_t * grid_scale)))
+        teacher_map = teacher_map[:, :, :keep_h, :keep_w]
+    if teacher_map.shape[-2:] != target_hw:
+        teacher_map = F.interpolate(teacher_map, size=target_hw, mode="bilinear", align_corners=False)
+    return teacher_map
+
 
 def distill_dino_to_student(
     config: Dict[str, Any],
@@ -278,7 +337,7 @@ def distill_dino_to_student(
     epochs: Optional[int] = None,
     save_dir: Optional[Path] = None,
 ) -> Tuple[nn.Module, Dict[str, Any]]:
-    """Distill a DINOv2 teacher into a compact ViT student and export best epoch to ONNX."""
+    """Distill DINOv2 bbox teacher into compact ViT detector, reporting mAP50/mAP95 & exporting ONNX."""
     seed_everything(int(config.get("system", {}).get("seed", 42)))
     device = get_device(config.get("system", {}).get("device", "cuda"))
     root = Path(config.get("_project_root", "."))
@@ -289,6 +348,10 @@ def distill_dino_to_student(
     student_img_size = int(dcfg.get("student_img_size", default_img_size))
     batch_size = int(dcfg.get("batch_size", 8))
     n_epochs = int(epochs if epochs is not None else dcfg.get("epochs", 15))
+    lr = float(dcfg.get("learning_rate", 1e-3))
+    temp = float(dcfg.get("temperature", 4.0))
+    soft_w = float(dcfg.get("soft_target_loss_weight", 0.5))
+    hard_w = float(dcfg.get("ce_loss_weight", 0.5))
     run_name = str(dcfg.get("run_name", "vit_from_foundation"))
     onnx_filename = str(dcfg.get("onnx_filename", "student_best.onnx"))
 
@@ -296,74 +359,138 @@ def distill_dino_to_student(
     print(f"[DINO->Student] Run directory: {run_dir}")
 
     teacher = build_model(config, device=device, model_type="vit_teacher")
+    search_root = save_dir if (save_dir and find_latest_checkpoint(save_dir, "vit_teacher_xview*/best.pt")) else checkpoints_dir
     teacher_weights = _resolve_teacher_path(
         dcfg.get("teacher_weights", "auto"),
         root,
-        checkpoints_dir,
+        search_root,
         pattern="vit_teacher_xview*/best.pt",
     )
     if teacher_weights and teacher_weights.is_file():
-        teacher = load_weights(teacher, teacher_weights, device=device)
-        print(f"[DINO->Student] Loaded fine-tuned DINOv2 teacher from: {teacher_weights}")
+        ckpt = torch.load(teacher_weights, map_location=device, weights_only=True)
+        sd = ckpt.get("model_state_dict", ckpt)
+        if "det_head.0.weight" in sd:
+            teacher.load_state_dict(sd)
+            teacher.to(device).eval()
+            print(f"[DINO->Student] Loaded fine-tuned DINOv2 teacher from: {teacher_weights}")
+        else:
+            print(f"[DINO->Student] WARNING: Ignoring legacy classifier checkpoint ({teacher_weights}); using fresh DINOv2Detector.")
     else:
         print(
             "[DINO->Student] WARNING: No fine-tuned DINOv2 checkpoint found under checkpoints/vit_teacher_xview*/best.pt. "
-            "Run `python scripts/train.py --model vit_teacher` first for an adapted teacher head."
+            "Run `python scripts/train.py --model vit_teacher` first."
         )
     teacher.eval()
     for p in teacher.parameters():
         p.requires_grad = False
 
     student = build_model(config, device=device, model_type="vit_student")
+    print(f"[DINO->Student] Student params={sum(p.numel() for p in student.parameters()):,}")
 
-    train_loader, val_loader, train_labels = _make_xview_distill_loaders(
-        config,
-        data_config,
-        img_size=student_img_size,
+    if data_config is None:
+        yaml_path = config.get("xview", {}).get("data_yaml") or config.get("model", {}).get("yolov8", {}).get("yolo_data_yaml", "config/xview_yolo.yaml")
+        data_config = load_config(yaml_path)
+
+    train_paths, train_boxes = load_xview_detection_split(data_config, "train", project_root=root, max_samples=max_samples)
+    val_paths, val_boxes = load_xview_detection_split(data_config, "val", project_root=root, max_samples=max_samples)
+    num_workers = int(dcfg.get("num_workers", 2))
+
+    train_loader = DataLoader(
+        XViewDetectionDataset(train_paths, train_boxes, img_size=student_img_size),
         batch_size=batch_size,
-        num_workers=int(dcfg.get("num_workers", 2)),
-        max_samples=max_samples,
+        shuffle=True,
+        num_workers=num_workers,
+        pin_memory=True,
+        collate_fn=xview_detection_collate,
     )
-    class_weights = compute_balanced_class_weights(train_labels, device, override=dcfg.get("class_weight", "auto"))
-    print(
-        f"[DINO->Student] Student params={sum(p.numel() for p in student.parameters()):,} | "
-        f"loss_weights=[bg={class_weights[0]:.3f}, vehicle={class_weights[1]:.3f}]"
+    val_loader = DataLoader(
+        XViewDetectionDataset(val_paths, val_boxes, img_size=student_img_size),
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        pin_memory=True,
+        collate_fn=xview_detection_collate,
     )
+    print(f"[DINO->Student] Train: {len(train_paths)} imgs | Val: {len(val_paths)} imgs | chip={student_img_size}x{student_img_size}")
 
-    student, metrics = knowledge_distillation(
-        teacher_logits_fn=teacher,
-        student=student,
-        train_loader=train_loader,
-        val_loader=val_loader,
-        learning_rate=float(dcfg.get("learning_rate", 1e-3)),
-        T=float(dcfg.get("temperature", 4.0)),
-        soft_target_loss_weight=float(dcfg.get("soft_target_loss_weight", 0.5)),
-        ce_loss_weight=float(dcfg.get("ce_loss_weight", 0.5)),
-        class_weights=class_weights,
-        device=device,
-        epochs=n_epochs,
-        target_class_idx=1,
-        run_dir=run_dir,
-        img_size=student_img_size,
-        onnx_filename=onnx_filename,
-        config=config,
-        tag="DINO->Student",
-    )
+    optimizer = torch.optim.AdamW(student.parameters(), lr=lr, weight_decay=1e-4)
+    teacher_grid_scale = float(getattr(teacher, "grid_scale", 1.0))
+    student_grid_scale = float(getattr(student, "grid_scale", 1.0))
 
-    compare_models(
-        model1=teacher,
-        model2=student,
-        val_loader=val_loader,
-        device=device,
-        target_class_idx=1,
-        model1_name="DINOv2 Teacher",
-        model2_name="ViT Student",
+    best_state = copy.deepcopy(student.state_dict())
+    best_epoch = 1
+    best_score = (-1.0, -1.0, float("-inf"))
+    best_metrics: Dict[str, Any] = {}
+
+    for epoch in range(1, n_epochs + 1):
+        student.train()
+        running_loss = 0.0
+        for images, targets in train_loader:
+            images = images.to(device)
+            optimizer.zero_grad()
+
+            s_map = student(images)
+            with torch.no_grad():
+                t_map = _align_teacher_map(teacher(images), s_map.shape[-2:], teacher_grid_scale)
+
+            gt_loss, _ = compute_vit_detection_loss(s_map, targets, grid_scale=student_grid_scale)
+            t_prob = torch.sigmoid(t_map[:, 0] / temp)
+            obj_distill = F.binary_cross_entropy_with_logits(s_map[:, 0] / temp, t_prob) * (temp ** 2)
+            box_distill = F.smooth_l1_loss(torch.sigmoid(s_map[:, 1:]), torch.sigmoid(t_map[:, 1:]))
+            loss = hard_w * gt_loss + soft_w * (obj_distill + box_distill)
+
+            loss.backward()
+            optimizer.step()
+            running_loss += float(loss.item())
+
+        train_loss = running_loss / max(1, len(train_loader))
+        vm = evaluate_vit_detector(student, val_loader, device)
+        print(
+            f"[DINO->Student] Epoch {epoch:02d}/{n_epochs:02d} | "
+            f"Train Loss: {train_loss:.4f} | Val Loss: {vm['loss']:.4f} | "
+            f"mAP50: {vm['map50']:.2%} | mAP95: {vm['map95']:.2%}",
+            flush=True,
+        )
+
+        score = (vm["map95"], vm["map50"], -vm["loss"])
+        if score > best_score:
+            best_score = score
+            best_epoch = epoch
+            best_state = copy.deepcopy(student.state_dict())
+            best_metrics = vm
+
+    student.load_state_dict(best_state)
+    best_metrics = dict(best_metrics)
+    best_metrics["best_epoch"] = best_epoch
+
+    pt_path = run_dir / "best.pt"
+    torch.save(
+        {"best_epoch": best_epoch, "model_state_dict": student.state_dict(), "config": config, "metrics": best_metrics},
+        pt_path,
     )
-    return student, metrics
+    print(f"[DINO->Student] Saved best epoch ({best_epoch}/{n_epochs}) to: {pt_path} ({pt_path.stat().st_size / 1024:.1f} KB)")
+    onnx_path = export_onnx(student, run_dir / onnx_filename, imgsz=student_img_size)
+    best_metrics["best_checkpoint"] = str(pt_path)
+    best_metrics["onnx_path"] = str(onnx_path)
+    best_metrics["run_dir"] = str(run_dir)
+
+    t_val = evaluate_vit_detector(teacher, val_loader, device)
+    s_val = best_metrics
+    print(f"\n{'Metric':<12} | {'DINOv2 Teacher':<24} | {'ViT Student':<24} | {'Diff':<12}")
+    print("-" * 80)
+    for k, label in (("loss", "LOSS"), ("map50", "MAP50"), ("map95", "MAP95")):
+        v1, v2 = t_val[k], s_val[k]
+        fmt = (lambda v: f"{v:.4f}") if k == "loss" else (lambda v: f"{v:.2%}")
+        diff = f"{v2 - v1:+.4f}" if k == "loss" else f"{v2 - v1:+.2%}"
+        print(f"{label:<12} | {fmt(v1):<24} | {fmt(v2):<24} | {diff:<12}")
+    print(f"{'PARAMS':<12} | {_param_summary(teacher):<24} | {_param_summary(student):<24} |")
+    print("-" * 80 + "\n")
+
+    return student, best_metrics
 
 
 # ==============================================================================
-# 4. Evaluation & Side-by-Side Comparison
+# 4. Evaluation & Side-by-Side Comparison (Classification Models)
 # ==============================================================================
 
 def evaluate_model(
@@ -412,7 +539,7 @@ def compare_models(
     model1_name: str = "Model 1",
     model2_name: str = "Model 2",
 ) -> Dict[str, Dict[str, float]]:
-    """Compare two models side-by-side on the same validation DataLoader."""
+    """Compare two classifiers side-by-side on the same validation DataLoader."""
     device = device or get_device()
     if isinstance(model1, nn.Module):
         model1 = model1.to(device)
