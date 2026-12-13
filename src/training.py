@@ -71,7 +71,7 @@ def _make_xview_loaders(
     )
 
     train_loader = DataLoader(
-        XViewVehicleDataset(train_paths, train_labels, img_size=img_size),
+        XViewVehicleDataset(train_paths, train_labels, img_size=img_size, augment=True),
         batch_size=batch_size,
         shuffle=True,
         num_workers=num_workers,
@@ -209,22 +209,29 @@ def train_yolo(
     config: Dict[str, Any],
     data_config: Optional[Dict[str, Any]] = None,
     epochs: Optional[int] = None,
+    max_samples: Optional[int] = None,
+    save_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Train YOLOv8 object detector on Kaggle xView unified `vehicle` annotations."""
+    """Train YOLOv8 / YOLOv8-P2 object detector on Kaggle xView unified `vehicle` annotations."""
     seed_everything(int(config.get("system", {}).get("seed", 42)))
     data_config = _get_xview_config(config, data_config)
     yolo_cfg = config.get("model", {}).get("yolov8", {})
     train_cfg = config.get("training", {}).get("yolov8", config.get("training", {}))
     paths_cfg = config.get("paths", {})
     default_img_size = int(config.get("xview", {}).get("img_size", 640))
+    min_train_px = float(config.get("xview", {}).get("min_train_box_px", 2.0))
+    min_train_norm = min_train_px / float(default_img_size)
+    max_train_boxes = int(config.get("xview", {}).get("max_train_boxes_per_chip", 350))
 
-    checkpoints_dir = Path(paths_cfg.get("checkpoints_dir", "checkpoints"))
+    checkpoints_dir = Path(save_dir) if save_dir else Path(paths_cfg.get("checkpoints_dir", "checkpoints"))
     checkpoints_dir.mkdir(parents=True, exist_ok=True)
 
     xview_root = resolve_xview_root(data_config, project_root=config.get("_project_root"))
     vehicle_ids = get_xview_vehicle_ids(data_config)
 
-    root_tag = hashlib.sha1(f"{xview_root}:{sorted(vehicle_ids)}".encode("utf-8")).hexdigest()[:10]
+    root_tag = hashlib.sha1(
+        f"{xview_root}:{sorted(vehicle_ids)}:{max_samples}:{min_train_px}:{max_train_boxes}".encode("utf-8")
+    ).hexdigest()[:10]
     prepared_root = Path(tempfile.gettempdir()) / f"space_dp_xview_vehicles_{root_tag}"
     prepared_root.mkdir(parents=True, exist_ok=True)
 
@@ -243,6 +250,7 @@ def train_yolo(
         image_dir.mkdir(parents=True, exist_ok=True)
         label_dir.mkdir(parents=True, exist_ok=True)
 
+        kept_imgs = 0
         for entry in manifest_path.read_text(encoding="utf-8").splitlines():
             if not entry.strip():
                 continue
@@ -252,7 +260,12 @@ def train_yolo(
             for line in source_label.read_text(encoding="utf-8").splitlines():
                 vals = line.split()
                 if len(vals) == 5 and int(vals[0]) in vehicle_ids:
+                    bw, bh = float(vals[3]), float(vals[4])
+                    if split == "train" and (bw < min_train_norm or bh < min_train_norm):
+                        continue
                     filtered.append("0 " + " ".join(f"{float(v):.8f}" for v in vals[1:]))
+            if split == "train" and max_train_boxes > 0 and len(filtered) > max_train_boxes:
+                continue
             vehicle_counts[split] += len(filtered)
             if split == "train":
                 train_img_total += 1
@@ -262,6 +275,9 @@ def train_yolo(
             if not local_img.exists():
                 local_img.symlink_to(image_path)
             (label_dir / f"{image_path.stem}.txt").write_text("\n".join(filtered) + ("\n" if filtered else ""), encoding="utf-8")
+            kept_imgs += 1
+            if max_samples is not None and kept_imgs >= max_samples:
+                break
 
         resolved_data[split] = f"images/{split}"
 
@@ -276,14 +292,17 @@ def train_yolo(
         cls_loss_weight = float(cls_cfg)
 
     imgsz = int(yolo_cfg.get("imgsz", default_img_size))
+    arch_yaml = yolo_cfg.get("arch_yaml")
+    model_name = yolo_cfg.get("model_name", "yolov8s.pt")
     print(
-        f"[YOLOv8] Unified class='vehicle' ({len(vehicle_ids)} xView subtypes) | imgsz={imgsz} | "
-        f"train positive imgs={train_img_pos}/{train_img_total} ({train_img_pos / max(1, train_img_total):.1%}) | "
+        f"[YOLOv8] arch={arch_yaml or model_name} (weights={model_name}) | class='vehicle' ({len(vehicle_ids)} subtypes) | "
+        f"imgsz={imgsz} | train pos={train_img_pos}/{train_img_total} ({train_img_pos / max(1, train_img_total):.1%}) | "
         f"cls_loss_weight={cls_loss_weight}"
     )
 
     detector = YOLOv8Detector(
-        model_name=yolo_cfg.get("model_name", "yolov8n.pt"),
+        model_name=model_name,
+        arch_yaml=arch_yaml,
         conf_threshold=float(yolo_cfg.get("conf_threshold", 0.25)),
         iou_threshold=float(yolo_cfg.get("iou_threshold", 0.45)),
         target_classes=["vehicle"],
@@ -300,18 +319,23 @@ def train_yolo(
         device=device,
         epochs=int(epochs if epochs is not None else train_cfg.get("epochs", 30)),
         imgsz=imgsz,
-        batch=int(train_cfg.get("batch_size", 8)),
+        batch=int(train_cfg.get("batch_size", 4)),
+        workers=int(train_cfg.get("num_workers", 2)),
         optimizer=str(train_cfg.get("optimizer", "AdamW")),
-        lr0=float(train_cfg.get("learning_rate", 1e-4)),
+        lr0=float(train_cfg.get("learning_rate", 1e-3)),
+        warmup_bias_lr=float(train_cfg.get("warmup_bias_lr", 0.0)),
+        cos_lr=True,
         weight_decay=float(train_cfg.get("weight_decay", 5e-4)),
-        patience=int(train_cfg.get("patience", 6)),
+        patience=int(train_cfg.get("patience", 8)),
         project=str(checkpoints_dir),
         name=run_dir.name,
         mosaic=float(yolo_cfg.get("mosaic", 0.0)),
+        scale=float(yolo_cfg.get("scale", 0.20)),
+        fliplr=float(yolo_cfg.get("fliplr", 0.5)),
         flipud=float(yolo_cfg.get("flipud", 0.5)),
         hsv_h=float(yolo_cfg.get("hsv_h", 0.0)),
-        hsv_s=float(yolo_cfg.get("hsv_s", 0.0)),
-        hsv_v=float(yolo_cfg.get("hsv_v", 0.0)),
+        hsv_s=float(yolo_cfg.get("hsv_s", 0.1)),
+        hsv_v=float(yolo_cfg.get("hsv_v", 0.15)),
         cls=cls_loss_weight,
         exist_ok=True,
     )
@@ -414,11 +438,14 @@ def train_vit(
     paths_cfg = config.get("paths", {})
 
     img_size = int(cfg.get("img_size", config.get("xview", {}).get("img_size", 640)))
+    min_train_px = float(config.get("xview", {}).get("min_train_box_px", 2.0))
     batch_size = int(cfg.get("batch_size", 8))
-    lr = float(cfg.get("learning_rate", 1e-4 if role == "teacher" else 1e-3))
+    lr = float(cfg.get("learning_rate", 5e-4 if role == "teacher" else 1e-3))
+    backbone_lr = float(cfg.get("backbone_lr", lr * 0.05))
+    warmup_epochs = int(cfg.get("warmup_epochs", 1))
     weight_decay = float(cfg.get("weight_decay", 1e-4))
-    n_epochs = int(epochs if epochs is not None else cfg.get("epochs", 15))
-    patience = int(cfg.get("patience", 4))
+    n_epochs = int(epochs if epochs is not None else cfg.get("epochs", 25))
+    patience = int(cfg.get("patience", 6))
     run_name = str(cfg.get("run_name", f"{model_type}_xview"))
     num_workers = int(cfg.get("num_workers", 2))
 
@@ -427,13 +454,13 @@ def train_vit(
     n_train_boxes = sum(len(b) for b in train_boxes)
     n_val_boxes = sum(len(b) for b in val_boxes)
     print(
-        f"[xView Det] Train: {len(train_paths)} imgs ({n_train_boxes} boxes) | "
+        f"[xView Det] Train: {len(train_paths)} imgs ({n_train_boxes} boxes, D4-aug=True, min_px={min_train_px}) | "
         f"Val: {len(val_paths)} imgs ({n_val_boxes} boxes) | chip={img_size}x{img_size}",
         flush=True,
     )
 
     train_loader = DataLoader(
-        XViewDetectionDataset(train_paths, train_boxes, img_size=img_size),
+        XViewDetectionDataset(train_paths, train_boxes, img_size=img_size, augment=True, min_box_px=min_train_px),
         batch_size=batch_size,
         shuffle=True,
         num_workers=num_workers,
@@ -441,7 +468,7 @@ def train_vit(
         collate_fn=xview_detection_collate,
     )
     val_loader = DataLoader(
-        XViewDetectionDataset(val_paths, val_boxes, img_size=img_size),
+        XViewDetectionDataset(val_paths, val_boxes, img_size=img_size, augment=False, min_box_px=0.0),
         batch_size=batch_size,
         shuffle=False,
         num_workers=num_workers,
@@ -452,14 +479,29 @@ def train_vit(
     model = build_model(config, device=device, model_type=model_type)
     trainable = [p for p in model.parameters() if p.requires_grad]
     unfrozen = getattr(model, "unfreeze_last_blocks", 0)
+    if hasattr(model, "parameter_groups"):
+        param_groups = model.parameter_groups(backbone_lr=backbone_lr, head_lr=lr)
+        lr_info = f"backbone_lr={backbone_lr}, head_lr={lr}"
+    else:
+        param_groups = trainable
+        lr_info = f"lr={lr}"
+
     print(
         f"[{model_type}] Device={device} | Params={sum(p.numel() for p in model.parameters()):,} "
-        f"(trainable={sum(p.numel() for p in trainable):,}, unfrozen_blocks={unfrozen}) | lr={lr} | epochs={n_epochs}",
+        f"(trainable={sum(p.numel() for p in trainable):,}, unfrozen_blocks={unfrozen}) | {lr_info} | epochs={n_epochs}",
         flush=True,
     )
 
-    optimizer = torch.optim.AdamW(trainable, lr=lr, weight_decay=weight_decay)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, n_epochs))
+    optimizer = torch.optim.AdamW(param_groups, lr=lr, weight_decay=weight_decay)
+    if n_epochs > warmup_epochs > 0:
+        warmup = torch.optim.lr_scheduler.LinearLR(optimizer, start_factor=0.2, total_iters=warmup_epochs)
+        cosine = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, n_epochs - warmup_epochs), eta_min=1e-6)
+        scheduler: torch.optim.lr_scheduler.LRScheduler = torch.optim.lr_scheduler.SequentialLR(
+            optimizer, schedulers=[warmup, cosine], milestones=[warmup_epochs]
+        )
+    else:
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, n_epochs), eta_min=1e-6)
+
     scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
     grid_scale = float(getattr(model, "grid_scale", 1.0))
 
@@ -484,7 +526,8 @@ def train_vit(
 
             with torch.amp.autocast("cuda", enabled=device.type == "cuda"):
                 pred_map = model(images)
-                loss, parts = compute_vit_detection_loss(pred_map, targets, grid_scale=grid_scale)
+            # Compute CIoU + Varifocal loss strictly in float32 to prevent fp16 underflow on small boxes
+            loss, parts = compute_vit_detection_loss(pred_map.float(), targets, grid_scale=grid_scale)
 
             scale_before = scaler.get_scale()
             scaler.scale(loss).backward()
@@ -567,7 +610,7 @@ def train_model(
     """Dispatch training to train_yolo, train_mobilenet, or train_vit."""
     m_type = (model_type or config.get("model", {}).get("type", "yolov8")).lower()
     if m_type in ("yolov8", "yolo"):
-        return train_yolo(config, data_config=data_config, epochs=epochs)
+        return train_yolo(config, data_config=data_config, epochs=epochs, max_samples=max_samples, save_dir=save_dir)
     if m_type == "mobilenet":
         return train_mobilenet(config, data_config=data_config, max_samples=max_samples, epochs=epochs, save_dir=save_dir)
     if m_type in ("vit_teacher", "dino", "dinov2"):

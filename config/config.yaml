@@ -4,7 +4,7 @@
 
 project:
   name: "Space_DP"
-  version: "0.3.0"
+  version: "0.4.0"
   seed: 42
 
 system:
@@ -21,52 +21,57 @@ xview:
   data_yaml: "config/xview_yolo.yaml"
   img_size: 640                 # Unified native xView chip size (640x640 everywhere)
   target_class_name: "vehicle"
+  min_train_box_px: 2.0         # Filter <2px clipped edge slivers in train split only
+  max_train_boxes_per_chip: 350 # Skip 0.17% extreme >350-box train outliers to prevent P2 assigner OOM (val untouched)
 
 # ==============================================================================
 # Models (yolov8 | mobilenet | vit_teacher | vit_student)
 # ==============================================================================
 model:
-  type: "yolov8"
+  type: "vit_teacher"
   teacher_name: "yolov8"
   student_name: "mobilenet"
 
   yolov8:
-    model_name: "yolov8n.pt"
+    model_name: "yolov8s.pt"     # 11.1M COCO-pretrained teacher (3.7x yolov8n capacity, 98% weights transferred)
     run_name: "yolov8_vehicle"
     task: "detect"
     imgsz: 640
-    cls_loss_weight: "auto"     # Auto-computed from vehicle appearance rate (~1.29 on xView train)
-    conf_threshold: 0.3
+    cls_loss_weight: "auto"      # Auto-computed from vehicle appearance rate (~1.29 on xView train)
+    conf_threshold: 0.25
     iou_threshold: 0.45
     target_classes:
       - "vehicle"
-    mosaic: 0.0
-    flipud: 0.5
+    mosaic: 0.0                  # Keep 14px cars at native scale & avoid 4x GT OOM in P2 TaskAlignedAssigner
+    scale: 0.20                  # Tight scale [0.80, 1.20] preserving tiny vehicles
+    fliplr: 0.5
+    flipud: 0.5                  # Valid nadir satellite vertical flip
     hsv_h: 0.0
-    hsv_s: 0.0
-    hsv_v: 0.0
+    hsv_s: 0.1
+    hsv_v: 0.15
     yolo_data_yaml: "config/xview_yolo.yaml"
 
   mobilenet:
-    num_classes: 2              # 0 = background, 1 = vehicle
+    num_classes: 2               # 0 = background, 1 = vehicle
     in_channels: 3
     dropout: 0.3
     width_mult: 1.0
 
   vit_teacher:
     backbone: "dinov2_vitb14_reg"
-    num_classes: 1              # Single `vehicle` detection class
-    img_size: 640               # Auto-padded +4px to 644x644 (patch_size=14) without resizing
-    unfreeze_last_blocks: 3     # Unfreeze last 3 transformer blocks + norm so DINOv2 adapts to xView
+    num_classes: 1               # Single `vehicle` detection class
+    img_size: 640                # Auto-padded +4px to 644x644 (patch_size=14) without resizing
+    feature_layers: [5, 8, 11]   # ViTDet multi-scale fusion (fine edges + mid context + semantics)
+    unfreeze_last_blocks: 4      # Unfreeze blocks 8..11 + norm with differential low LR
     dropout: 0.1
 
   vit_student:
-    arch: "tiny_vit"            # "tiny_vit" (~260k params, Arduino/ONNX-ready) or "dinov2_vits14_reg"
-    num_classes: 1              # Single `vehicle` detection class
+    arch: "tiny_vit"             # Hybrid Conv-stem + ViT + Stride-8 FPN (~420k params, TensorRT-ready)
+    num_classes: 1               # Single `vehicle` detection class
     img_size: 640
-    patch_size: 16              # 16x16 patches (40x40 grid) match median xView vehicle size
-    embed_dim: 64
-    depth: 3
+    patch_size: 16
+    embed_dim: 96
+    depth: 4
     num_heads: 4
     dropout: 0.1
 
@@ -79,8 +84,10 @@ training:
     batch_size: 8
     learning_rate: 0.001
     optimizer: "AdamW"
+    warmup_bias_lr: 0.0         # Critical for AdamW (prevents Ultralytics default 0.1 bias LR spike)
     weight_decay: 0.0005
-    patience: 6
+    patience: 8
+    num_workers: 2
 
   mobilenet:
     run_name: "mobilenet_xview"
@@ -89,28 +96,31 @@ training:
     batch_size: 8
     learning_rate: 0.001
     weight_decay: 0.0001
-    class_weight: "auto"        # Inverse-frequency weights [N/(2*N_neg), N/(2*N_pos)] (~[0.82, 1.29])
+    class_weight: "auto"
     patience: 5
     num_workers: 2
 
   vit_teacher:
     run_name: "vit_teacher_xview"
     img_size: 640
-    epochs: 15
+    epochs: 25
     batch_size: 8
-    learning_rate: 0.0001
+    backbone_lr: 0.00002         # 2e-5 on unfrozen DINOv2 blocks (prevents late-epoch divergence)
+    learning_rate: 0.0005        # 5e-4 on multi-scale neck + upsample + det_head
+    warmup_epochs: 1
     weight_decay: 0.0001
-    patience: 4
+    patience: 6
     num_workers: 2
 
   vit_student:
     run_name: "vit_student_xview"
     img_size: 640
-    epochs: 15
+    epochs: 20
     batch_size: 8
     learning_rate: 0.001
+    warmup_epochs: 1
     weight_decay: 0.0001
-    patience: 5
+    patience: 6
     num_workers: 2
 
 # ==============================================================================
@@ -119,7 +129,7 @@ training:
 distillation:
   yolo_to_mobilenet:
     run_name: "cnn_from_yolov8"
-    teacher_weights: "auto"     # Auto-picks latest checkpoints/yolov8_vehicle*/weights/best.pt
+    teacher_weights: "auto"      # Auto-picks latest checkpoints/yolov8_vehicle*/weights/best.pt
     teacher_img_size: 640
     student_img_size: 640
     epochs: 15
@@ -134,15 +144,14 @@ distillation:
 
   dino_to_student:
     run_name: "vit_from_foundation"
-    teacher_weights: "auto"     # Auto-picks latest checkpoints/vit_teacher_xview*/best.pt
+    teacher_weights: "auto"      # Auto-picks latest checkpoints/vit_teacher_xview*/best.pt
     student_img_size: 640
-    epochs: 15
+    epochs: 20
     batch_size: 8
     learning_rate: 0.001
-    temperature: 4.0
+    temperature: 2.0
     soft_target_loss_weight: 0.5
     ce_loss_weight: 0.5
-    class_weight: "auto"
     num_workers: 2
     onnx_filename: "student_best.onnx"
 

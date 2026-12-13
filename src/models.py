@@ -1,9 +1,8 @@
-"""Model architectures and factory for Space_DP (MobileNet, YOLOv8, DINOv2, TinyViT)."""
+"""Model architectures and detection losses for Space_DP (MobileNet, YOLOv8-P2, Multi-Scale DINOv2, Hybrid TinyViT)."""
 
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
-import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -32,7 +31,7 @@ class DepthwiseSeparableConv(nn.Module):
 
 
 class MobileNet(nn.Module):
-    """Lightweight MobileNet CNN for binary truck or chip classification."""
+    """Lightweight MobileNet CNN for binary vehicle or chip classification."""
 
     def __init__(
         self,
@@ -68,15 +67,16 @@ class MobileNet(nn.Module):
 
 
 # ==============================================================================
-# 2. YOLOv8 (Teacher Track A)
+# 2. YOLOv8 / YOLOv8-P2 (Teacher Track A)
 # ==============================================================================
 
 class YOLOv8Detector:
-    """Thin Ultralytics YOLOv8 wrapper with GPU teacher-logit extraction."""
+    """Ultralytics YOLOv8 wrapper supporting P2 small-object architecture & GPU logit extraction."""
 
     def __init__(
         self,
-        model_name: str = "yolov8n.pt",
+        model_name: str = "yolov8s.pt",
+        arch_yaml: Optional[str] = None,
         task: str = "detect",
         conf_threshold: float = 0.25,
         iou_threshold: float = 0.45,
@@ -85,13 +85,28 @@ class YOLOv8Detector:
         from ultralytics import YOLO
 
         self.model_name = model_name
+        self.arch_yaml = arch_yaml
         self.conf_threshold = conf_threshold
         self.iou_threshold = iou_threshold
         self.target_classes = target_classes or ["vehicle"]
-        self.model = YOLO(model_name, task=task)
+
+        if arch_yaml and not Path(model_name).is_file():
+            self.model = YOLO(arch_yaml, task=task).load(model_name)
+        elif arch_yaml and Path(model_name).name in ("yolov8n.pt", "yolov8s.pt", "yolov8m.pt"):
+            self.model = YOLO(arch_yaml, task=task).load(model_name)
+        else:
+            self.model = YOLO(model_name, task=task)
         self._raw_device: Optional[torch.device] = None
 
     def train(self, data_yaml: Union[str, Path], **kwargs: Any) -> Any:
+        def _cap_val_batch(trainer: Any) -> None:
+            if getattr(trainer, "test_loader", None) is not None and trainer.test_loader.batch_size > trainer.batch_size:
+                val_path = trainer.data.get("val") or trainer.data.get("test")
+                trainer.test_loader = trainer.get_dataloader(val_path, batch_size=trainer.batch_size, rank=-1, mode="val")
+                if getattr(trainer, "validator", None) is not None:
+                    trainer.validator.dataloader = trainer.test_loader
+
+        self.model.add_callback("on_pretrain_routine_end", _cap_val_batch)
         return self.model.train(data=str(data_yaml), **kwargs)
 
     def predict(self, source: Any, conf: Optional[float] = None, iou: Optional[float] = None, **kwargs: Any) -> List[Any]:
@@ -116,7 +131,6 @@ class YOLOv8Detector:
 
         out = raw(x)
         pred = out[0] if isinstance(out, (tuple, list)) else out
-        # pred shape: (B, 4 + nc, N_anchors); channels 4: are sigmoid class probabilities
         p_vehicle = pred[:, 4:, :].amax(dim=(1, 2)).clamp(1e-5, 1.0 - 1e-5)
         thresh = torch.tensor(self.conf_threshold, device=p_vehicle.device, dtype=p_vehicle.dtype).clamp(1e-5, 1.0 - 1e-5)
         z = (torch.logit(p_vehicle) - torch.logit(thresh)).clamp(-6.0, 6.0)
@@ -126,37 +140,44 @@ class YOLOv8Detector:
 
 
 # ==============================================================================
-# 3. DINOv2 Detector Teacher & TinyViT Detector Student (Track B)
+# 3. Multi-Scale DINOv2 Detector & Hybrid TinyViT FPN Detector (Track B)
 # ==============================================================================
 
+BOX_PRIOR_NORM = 0.025  # 16 px @ 640x640 (matches xView median vehicle size with unsaturated gradient)
+
+
 def _make_det_head(in_channels: int, hidden_channels: int) -> nn.Sequential:
-    """Minimal 2-layer anchor-free detection head predicting [obj, dx, dy, bw, bh]."""
+    """2-layer anchor-free detection head predicting [obj_logit, tx, ty, tw, th]."""
     head = nn.Sequential(
-        nn.Conv2d(in_channels, hidden_channels, kernel_size=3, padding=1),
+        nn.Conv2d(in_channels, hidden_channels, kernel_size=3, padding=1, bias=False),
+        nn.BatchNorm2d(hidden_channels),
         nn.GELU(),
         nn.Conv2d(hidden_channels, 5, kernel_size=1),
     )
-    # Initialize objectness prior p=0.01 (-4.59) and box size prior ~0.022 (-3.8, ~14px @ 640)
     with torch.no_grad():
         head[-1].bias.zero_()
-        head[-1].bias[0] = -4.59
-        head[-1].bias[3] = -3.8
-        head[-1].bias[4] = -3.8
+        head[-1].bias[0] = -4.59  # objectness prior p=0.01; tw=th=0 starts right at BOX_PRIOR_NORM (16px)
     return head
 
 
 def _decode_grid_xyxy(pred_map: torch.Tensor, grid_scale: float = 1.0) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Decode dense map (B, 5, H_g, W_g) into objectness logits (B, N) and xyxy boxes (B, N, 4) in [0, 1]."""
+    """Decode dense map (B, 5, H_g, W_g) into fp32 objectness logits (B, N) and xyxy boxes (B, N, 4)."""
+    pred_map = pred_map.float()
     b, _, h_g, w_g = pred_map.shape
-    device, dtype = pred_map.device, pred_map.dtype
-    gy = torch.arange(h_g, device=device, dtype=dtype).view(1, h_g, 1)
-    gx = torch.arange(w_g, device=device, dtype=dtype).view(1, 1, w_g)
+    device = pred_map.device
+    gy = torch.arange(h_g, device=device, dtype=torch.float32).view(1, h_g, 1)
+    gx = torch.arange(w_g, device=device, dtype=torch.float32).view(1, 1, w_g)
 
     obj_logit = pred_map[:, 0].reshape(b, -1)
-    xc = ((gx + torch.sigmoid(pred_map[:, 1])) / float(w_g)) / grid_scale
-    yc = ((gy + torch.sigmoid(pred_map[:, 2])) / float(h_g)) / grid_scale
-    bw = torch.sigmoid(pred_map[:, 3]) / grid_scale
-    bh = torch.sigmoid(pred_map[:, 4]) / grid_scale
+    # Grid-sensitive center offset in (-0.5, 1.5) eliminates cell-boundary saturation & supports neighbor positives
+    dx = 2.0 * torch.sigmoid(pred_map[:, 1]) - 0.5
+    dy = 2.0 * torch.sigmoid(pred_map[:, 2]) - 0.5
+    xc = ((gx + dx) / float(w_g)) / grid_scale
+    yc = ((gy + dy) / float(h_g)) / grid_scale
+
+    # Log-scale width/height around 16px prior (~1.3px to ~530px @ 640 without gradient suppression)
+    bw = (BOX_PRIOR_NORM * torch.exp(pred_map[:, 3].clamp(-2.5, 3.5))) / grid_scale
+    bh = (BOX_PRIOR_NORM * torch.exp(pred_map[:, 4].clamp(-2.5, 3.5))) / grid_scale
 
     x1 = (xc - 0.5 * bw).clamp(0.0, 1.0)
     y1 = (yc - 0.5 * bh).clamp(0.0, 1.0)
@@ -166,13 +187,26 @@ def _decode_grid_xyxy(pred_map: torch.Tensor, grid_scale: float = 1.0) -> Tuple[
     return obj_logit, boxes
 
 
+def _diag_box_iou(boxes1: torch.Tensor, boxes2: torch.Tensor) -> torch.Tensor:
+    """Elementwise IoU between paired [N, 4] xyxy tensors."""
+    inter_x1 = torch.maximum(boxes1[:, 0], boxes2[:, 0])
+    inter_y1 = torch.maximum(boxes1[:, 1], boxes2[:, 1])
+    inter_x2 = torch.minimum(boxes1[:, 2], boxes2[:, 2])
+    inter_y2 = torch.minimum(boxes1[:, 3], boxes2[:, 3])
+    inter = (inter_x2 - inter_x1).clamp(min=0.0) * (inter_y2 - inter_y1).clamp(min=0.0)
+    area1 = (boxes1[:, 2] - boxes1[:, 0]).clamp(min=0.0) * (boxes1[:, 3] - boxes1[:, 1]).clamp(min=0.0)
+    area2 = (boxes2[:, 2] - boxes2[:, 0]).clamp(min=0.0) * (boxes2[:, 3] - boxes2[:, 1]).clamp(min=0.0)
+    return inter / (area1 + area2 - inter + 1e-7)
+
+
 @torch.no_grad()
 def decode_vit_boxes(
     pred_map: torch.Tensor,
     grid_scale: float = 1.0,
-    conf_threshold: float = 0.05,
-    iou_threshold: float = 0.5,
-    top_k: int = 100,
+    conf_threshold: float = 0.01,
+    iou_threshold: float = 0.45,
+    top_k: int = 600,
+    max_det: int = 300,
 ) -> Tuple[List[torch.Tensor], List[torch.Tensor]]:
     """Decode (B, 5, H_g, W_g) predictions into NMS-filtered boxes & confidence scores per image."""
     from torchvision.ops import nms
@@ -193,7 +227,7 @@ def decode_vit_boxes(
         if scores.numel() > top_k:
             top_idx = torch.topk(scores, top_k).indices
             scores, boxes = scores[top_idx], boxes[top_idx]
-        nms_idx = nms(boxes, scores, iou_threshold)
+        nms_idx = nms(boxes, scores, iou_threshold)[:max_det]
         boxes_out.append(boxes[nms_idx])
         scores_out.append(scores[nms_idx])
 
@@ -205,51 +239,83 @@ def compute_vit_detection_loss(
     target_boxes_list: List[torch.Tensor],
     grid_scale: float = 1.0,
     box_weight: float = 5.0,
+    l1_weight: float = 2.0,
 ) -> Tuple[torch.Tensor, Dict[str, float]]:
-    """Anchor-free grid detection loss: Focal objectness + CIoU box regression."""
-    from torchvision.ops import complete_box_iou_loss, sigmoid_focal_loss
+    """Float32 multi-positive detection loss: IoU-aware Varifocal objectness + CIoU + L1."""
+    from torchvision.ops import complete_box_iou_loss
 
+    pred_map = pred_map.float()
     b, _, h_g, w_g = pred_map.shape
-    device, dtype = pred_map.device, pred_map.dtype
+    device = pred_map.device
     obj_logit, pred_boxes = _decode_grid_xyxy(pred_map, grid_scale=grid_scale)
 
-    target_obj = torch.zeros((b, h_g * w_g), device=device, dtype=dtype)
-    target_boxes = torch.zeros((b, h_g * w_g, 4), device=device, dtype=dtype)
+    pos_mask = torch.zeros((b, h_g * w_g), device=device, dtype=torch.bool)
+    primary_mask = torch.zeros((b, h_g * w_g), device=device, dtype=torch.bool)
+    target_boxes = torch.zeros((b, h_g * w_g, 4), device=device, dtype=torch.float32)
 
     for i, gt in enumerate(target_boxes_list):
         if gt.numel() == 0:
             continue
-        gt = gt.to(device=device, dtype=dtype)
-        xc = 0.5 * (gt[:, 0] + gt[:, 2]) * grid_scale
-        yc = 0.5 * (gt[:, 1] + gt[:, 3]) * grid_scale
-        gx = (xc * w_g).long().clamp(0, w_g - 1)
-        gy = (yc * h_g).long().clamp(0, h_g - 1)
-        cell_idx = gy * w_g + gx
-        target_obj[i, cell_idx] = 1.0
-        target_boxes[i, cell_idx] = gt
+        gt = gt.to(device=device, dtype=torch.float32)
+        # Sort descending by area so smaller nearby cars overwrite larger neighbor spillovers
+        areas = (gt[:, 2] - gt[:, 0]) * (gt[:, 3] - gt[:, 1])
+        gt = gt[torch.argsort(areas, descending=True)]
 
-    num_pos = target_obj.sum().clamp(min=1.0)
-    loss_obj = sigmoid_focal_loss(obj_logit, target_obj, alpha=0.75, gamma=2.0, reduction="sum") / num_pos
+        cx = 0.5 * (gt[:, 0] + gt[:, 2]) * grid_scale * w_g
+        cy = 0.5 * (gt[:, 1] + gt[:, 3]) * grid_scale * h_g
+        gx = cx.long().clamp(0, w_g - 1)
+        gy = cy.long().clamp(0, h_g - 1)
 
-    pos_mask = target_obj > 0.5
+        # Neighbor cells (YOLOv5/v8 3-positive assignment)
+        gx_n = torch.where((cx - gx.float()) < 0.5, gx - 1, gx + 1).clamp(0, w_g - 1)
+        gy_n = torch.where((cy - gy.float()) < 0.5, gy - 1, gy + 1).clamp(0, h_g - 1)
+
+        for nb_gx, nb_gy in ((gx_n, gy), (gx, gy_n)):
+            nb_idx = nb_gy * w_g + nb_gx
+            free = ~primary_mask[i, nb_idx]
+            if free.any():
+                pos_mask[i, nb_idx[free]] = True
+                target_boxes[i, nb_idx[free]] = gt[free]
+
+        prim_idx = gy * w_g + gx
+        pos_mask[i, prim_idx] = True
+        primary_mask[i, prim_idx] = True
+        target_boxes[i, prim_idx] = gt
+
+    num_pos = pos_mask.sum().float().clamp(min=1.0)
+    q_target = torch.zeros((b, h_g * w_g), device=device, dtype=torch.float32)
+
     if pos_mask.any():
-        loss_box = complete_box_iou_loss(pred_boxes[pos_mask], target_boxes[pos_mask], reduction="mean")
+        p_boxes = pred_boxes[pos_mask]
+        t_boxes = target_boxes[pos_mask]
+        ious = _diag_box_iou(p_boxes, t_boxes).detach().clamp(0.05, 1.0)
+        q_target[pos_mask] = ious
+        loss_ciou = complete_box_iou_loss(p_boxes, t_boxes, reduction="mean")
+        loss_l1 = F.l1_loss(p_boxes, t_boxes, reduction="mean")
+        loss_box = loss_ciou + (l1_weight / box_weight) * loss_l1
     else:
-        loss_box = torch.tensor(0.0, device=device, dtype=dtype)
+        loss_box = torch.tensor(0.0, device=device, dtype=torch.float32)
+
+    # Varifocal weighting: full weight on positives toward IoU quality, focal p^2 damping on negatives
+    prob = torch.sigmoid(obj_logit).detach()
+    vfl_weight = torch.where(pos_mask, torch.ones_like(q_target), prob.pow(2.0) * 0.75)
+    bce = F.binary_cross_entropy_with_logits(obj_logit, q_target, reduction="none")
+    loss_obj = (bce * vfl_weight).sum() / num_pos
 
     total = loss_obj + box_weight * loss_box
     return total, {"loss_obj": float(loss_obj.item()), "loss_box": float(loss_box.item())}
 
 
 class DINOv2Detector(nn.Module):
-    """DINOv2 backbone with last N blocks unfrozen + dense patch-grid bbox head."""
+    """DINOv2 multi-layer ViTDet detector (fuses layers [5, 8, 11] -> 2x upsampled 92x92 stride-7 grid)."""
 
     def __init__(
         self,
         backbone_name: str = "dinov2_vitb14_reg",
         num_classes: int = 1,
         img_size: int = 640,
-        unfreeze_last_blocks: int = 3,
+        unfreeze_last_blocks: int = 4,
+        feature_layers: Sequence[int] = (5, 8, 11),
         freeze_backbone: Optional[bool] = None,
         dropout: float = 0.1,
     ) -> None:
@@ -257,9 +323,10 @@ class DINOv2Detector(nn.Module):
         self.backbone_name = backbone_name
         self.img_size = int(img_size)
         self.patch_size = 14
-        if freeze_backbone is True and unfreeze_last_blocks == 3:
+        if freeze_backbone is True:
             unfreeze_last_blocks = 0
         self.unfreeze_last_blocks = int(unfreeze_last_blocks)
+        self.feature_layers = tuple(int(i) for i in feature_layers)
 
         pad_h = (self.patch_size - self.img_size % self.patch_size) % self.patch_size
         self.padded_size = self.img_size + pad_h
@@ -277,9 +344,37 @@ class DINOv2Detector(nn.Module):
             for p in self.backbone.norm.parameters():
                 p.requires_grad = True
 
-        self.det_head = _make_det_head(embed_dim, 128)
+        fused_ch = embed_dim * len(self.feature_layers)
+        self.neck = nn.Sequential(
+            nn.Conv2d(fused_ch, 256, kernel_size=1, bias=False),
+            nn.BatchNorm2d(256),
+            nn.GELU(),
+        )
+        self.upsample = nn.Sequential(
+            nn.ConvTranspose2d(256, 128, kernel_size=2, stride=2, bias=False),
+            nn.BatchNorm2d(128),
+            nn.GELU(),
+            nn.Conv2d(128, 128, kernel_size=3, padding=1, bias=False),
+            nn.BatchNorm2d(128),
+            nn.GELU(),
+        )
+        self.det_head = _make_det_head(128, 128)
         self.register_buffer("mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
         self.register_buffer("std", torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1))
+
+    def parameter_groups(self, backbone_lr: float, head_lr: float) -> List[Dict[str, Any]]:
+        """Differential LR parameter groups (low LR on pretrained DINOv2 blocks, full LR on neck/head)."""
+        bb_params = [p for p in self.backbone.parameters() if p.requires_grad]
+        head_params = (
+            list(self.neck.parameters())
+            + list(self.upsample.parameters())
+            + list(self.det_head.parameters())
+        )
+        groups: List[Dict[str, Any]] = []
+        if bb_params:
+            groups.append({"params": bb_params, "lr": backbone_lr})
+        groups.append({"params": head_params, "lr": head_lr})
+        return groups
 
     def train(self, mode: bool = True) -> "DINOv2Detector":
         super().train(mode)
@@ -303,15 +398,13 @@ class DINOv2Detector(nn.Module):
 
         if self.unfreeze_last_blocks > 0:
             with torch.amp.autocast("cuda", enabled=x.is_cuda):
-                tokens = self.backbone.forward_features(x)["x_norm_patchtokens"]
+                feats = self.backbone.get_intermediate_layers(x, n=self.feature_layers, reshape=True, norm=True)
         else:
             with torch.no_grad(), torch.amp.autocast("cuda", enabled=x.is_cuda):
-                tokens = self.backbone.forward_features(x)["x_norm_patchtokens"]
+                feats = self.backbone.get_intermediate_layers(x, n=self.feature_layers, reshape=True, norm=True)
 
-        tokens = tokens.float()
-        b, n_tok, d = tokens.shape
-        g = int(math.isqrt(n_tok))
-        feat_map = tokens.transpose(1, 2).reshape(b, d, g, g)
+        fused = torch.cat([f.float() for f in feats], dim=1)
+        feat_map = self.upsample(self.neck(fused))
         return self.det_head(feat_map)
 
 
@@ -319,7 +412,7 @@ DINOv2Classifier = DINOv2Detector
 
 
 class TinyViT(nn.Module):
-    """Minimal, ONNX/Arduino-friendly Vision Transformer bbox detector."""
+    """Hybrid Conv-Stem + ViT + Stride-8 Skip-FPN detector (~430k params, ONNX & TensorRT ready)."""
 
     def __init__(
         self,
@@ -327,21 +420,37 @@ class TinyViT(nn.Module):
         img_size: int = 640,
         patch_size: int = 16,
         in_channels: int = 3,
-        embed_dim: int = 64,
-        depth: int = 3,
+        embed_dim: int = 96,
+        depth: int = 4,
         num_heads: int = 4,
         dropout: float = 0.1,
     ) -> None:
         super().__init__()
         self.img_size = int(img_size)
-        self.patch_size = int(patch_size)
-        self.grid_size = self.img_size // self.patch_size
+        self.patch_size = 16  # 4-stage stride (2 * 2 * 2 * 2 = 16) for ViT tokens, stride-8 FPN output
+        self.token_grid = self.img_size // 16
+        self.grid_size = self.img_size // 8
         self.grid_scale = 1.0
-        num_patches = self.grid_size * self.grid_size
+        num_patches = self.token_grid * self.token_grid
 
-        self.patch_embed = nn.Conv2d(in_channels, embed_dim, kernel_size=patch_size, stride=patch_size)
-        self.cls_token = nn.Parameter(torch.zeros(1, 1, embed_dim))
-        self.pos_embed = nn.Parameter(torch.randn(1, num_patches + 1, embed_dim) * 0.02)
+        # Progressive conv stem preserving sharp local vehicle edges at stride 8 (80x80)
+        self.stem_s8 = nn.Sequential(
+            nn.Conv2d(in_channels, 32, kernel_size=3, stride=2, padding=1, bias=False),
+            nn.BatchNorm2d(32),
+            nn.GELU(),
+            nn.Conv2d(32, 48, kernel_size=3, stride=2, padding=1, bias=False),
+            nn.BatchNorm2d(48),
+            nn.GELU(),
+            nn.Conv2d(48, 64, kernel_size=3, stride=2, padding=1, bias=False),
+            nn.BatchNorm2d(64),
+            nn.GELU(),
+        )
+        self.to_tokens = nn.Sequential(
+            nn.Conv2d(64, embed_dim, kernel_size=3, stride=2, padding=1, bias=False),
+            nn.BatchNorm2d(embed_dim),
+            nn.GELU(),
+        )
+        self.pos_embed = nn.Parameter(torch.randn(1, num_patches, embed_dim) * 0.02)
 
         encoder_layer = nn.TransformerEncoderLayer(
             d_model=embed_dim,
@@ -354,22 +463,36 @@ class TinyViT(nn.Module):
         )
         self.encoder = nn.TransformerEncoder(encoder_layer, num_layers=depth, enable_nested_tensor=False)
         self.norm = nn.LayerNorm(embed_dim)
-        self.det_head = _make_det_head(embed_dim, embed_dim)
+
+        self.up_proj = nn.Sequential(
+            nn.Conv2d(embed_dim, 64, kernel_size=1, bias=False),
+            nn.BatchNorm2d(64),
+            nn.GELU(),
+        )
+        self.fpn_fuse = nn.Sequential(
+            nn.Conv2d(64, 64, kernel_size=3, padding=1, bias=False),
+            nn.BatchNorm2d(64),
+            nn.GELU(),
+        )
+        self.det_head = _make_det_head(64, 64)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if not torch.jit.is_tracing() and x.shape[-2:] != (self.img_size, self.img_size):
             x = F.interpolate(x, size=(self.img_size, self.img_size), mode="bilinear", align_corners=False)
-        tokens = self.patch_embed(x).flatten(2).transpose(1, 2)
-        cls = self.cls_token.expand(tokens.size(0), -1, -1)
-        tokens = torch.cat([cls, tokens], dim=1) + self.pos_embed
+
+        s8 = self.stem_s8(x)  # (B, 64, 80, 80)
+        tok_map = self.to_tokens(s8)  # (B, D, 40, 40)
+        b, d, gh, gw = tok_map.shape
+        tokens = tok_map.flatten(2).transpose(1, 2) + self.pos_embed
         tokens = self.norm(self.encoder(tokens))
-        patch_tokens = tokens[:, 1:, :]
-        b, _, d = patch_tokens.shape
-        feat_map = patch_tokens.transpose(1, 2).reshape(b, d, self.grid_size, self.grid_size)
-        return self.det_head(feat_map)
+        vit_map = tokens.transpose(1, 2).reshape(b, d, gh, gw)
+
+        up = F.interpolate(self.up_proj(vit_map), scale_factor=2.0, mode="bilinear", align_corners=False)
+        fused = self.fpn_fuse(up + s8)
+        return self.det_head(fused)
 
 
-def build_Dinov2_teacher(num_classes: int = 1, img_size: int = 640, unfreeze_last_blocks: int = 3) -> nn.Module:
+def build_Dinov2_teacher(num_classes: int = 1, img_size: int = 640, unfreeze_last_blocks: int = 4) -> nn.Module:
     return DINOv2Detector(
         backbone_name="dinov2_vitb14_reg",
         num_classes=num_classes,
@@ -378,7 +501,7 @@ def build_Dinov2_teacher(num_classes: int = 1, img_size: int = 640, unfreeze_las
     )
 
 
-def build_Dinov2_student(num_classes: int = 1, img_size: int = 640, unfreeze_last_blocks: int = 3) -> nn.Module:
+def build_Dinov2_student(num_classes: int = 1, img_size: int = 640, unfreeze_last_blocks: int = 4) -> nn.Module:
     return DINOv2Detector(
         backbone_name="dinov2_vits14_reg",
         num_classes=num_classes,
@@ -413,7 +536,8 @@ def build_model(
     if m_type in ("yolov8", "yolo"):
         cfg = model_cfg.get("yolov8", {})
         return YOLOv8Detector(
-            model_name=cfg.get("model_name", "yolov8n.pt"),
+            model_name=cfg.get("model_name", "yolov8s.pt"),
+            arch_yaml=cfg.get("arch_yaml"),
             conf_threshold=float(cfg.get("conf_threshold", 0.25)),
             iou_threshold=float(cfg.get("iou_threshold", 0.45)),
             target_classes=cfg.get("target_classes", ["vehicle"]),
@@ -425,7 +549,8 @@ def build_model(
             backbone_name=str(cfg.get("backbone", "dinov2_vitb14_reg")),
             num_classes=int(cfg.get("num_classes", 1)),
             img_size=int(cfg.get("img_size", 640)),
-            unfreeze_last_blocks=int(cfg.get("unfreeze_last_blocks", 3)),
+            unfreeze_last_blocks=int(cfg.get("unfreeze_last_blocks", 4)),
+            feature_layers=cfg.get("feature_layers", [5, 8, 11]),
             dropout=float(cfg.get("dropout", 0.1)),
         )
         return model.to(device) if device else model
@@ -438,8 +563,8 @@ def build_model(
                 num_classes=int(cfg.get("num_classes", 1)),
                 img_size=int(cfg.get("img_size", 640)),
                 patch_size=int(cfg.get("patch_size", 16)),
-                embed_dim=int(cfg.get("embed_dim", 64)),
-                depth=int(cfg.get("depth", 3)),
+                embed_dim=int(cfg.get("embed_dim", 96)),
+                depth=int(cfg.get("depth", 4)),
                 num_heads=int(cfg.get("num_heads", 4)),
                 dropout=float(cfg.get("dropout", 0.1)),
             )
@@ -448,7 +573,8 @@ def build_model(
                 backbone_name=arch,
                 num_classes=int(cfg.get("num_classes", 1)),
                 img_size=int(cfg.get("img_size", 640)),
-                unfreeze_last_blocks=int(cfg.get("unfreeze_last_blocks", 3)),
+                unfreeze_last_blocks=int(cfg.get("unfreeze_last_blocks", 4)),
+                feature_layers=cfg.get("feature_layers", [5, 8, 11]),
                 dropout=float(cfg.get("dropout", 0.1)),
             )
         return model.to(device) if device else model

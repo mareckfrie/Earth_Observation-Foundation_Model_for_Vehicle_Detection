@@ -119,10 +119,12 @@ class XViewVehicleDataset(Dataset):
         image_paths: Sequence[Union[str, Path]],
         labels: Sequence[int],
         img_size: Union[int, Tuple[int, int]] = 640,
+        augment: bool = False,
     ) -> None:
         self.image_paths = [Path(p) for p in image_paths]
         self.labels = [int(y) for y in labels]
         self.img_size = (img_size, img_size) if isinstance(img_size, int) else (int(img_size[0]), int(img_size[1]))
+        self.augment = bool(augment)
         self.target_idx = 1  # 1 = vehicle, 0 = background
 
     def __len__(self) -> int:
@@ -144,6 +146,14 @@ class XViewVehicleDataset(Dataset):
                 arr = np.asarray(img, dtype=np.float32) / 255.0
 
         x = torch.from_numpy(arr).permute(2, 0, 1).contiguous()
+        if self.augment:
+            if torch.rand(1).item() < 0.5:
+                x = torch.flip(x, dims=[2])
+            if torch.rand(1).item() < 0.5:
+                x = torch.flip(x, dims=[1])
+            k_rot = int(torch.randint(0, 4, (1,)).item())
+            if k_rot > 0 and target_h == target_w:
+                x = torch.rot90(x, k=k_rot, dims=[1, 2])
         y = torch.tensor(self.labels[index], dtype=torch.long)
         return x, y
 
@@ -156,6 +166,7 @@ def load_xview_detection_split(
     split: str = "train",
     project_root: Optional[Union[str, Path]] = None,
     max_samples: Optional[int] = None,
+    min_box_norm: float = 0.0,
 ) -> Tuple[List[Path], List[np.ndarray]]:
     """Load xView image paths and normalized [x1, y1, x2, y2] vehicle boxes per image."""
     xview_root = resolve_xview_root(data_config, project_root=project_root)
@@ -190,7 +201,7 @@ def load_xview_detection_split(
                     y1 = max(0.0, min(1.0, yc - bh / 2.0))
                     x2 = max(0.0, min(1.0, xc + bw / 2.0))
                     y2 = max(0.0, min(1.0, yc + bh / 2.0))
-                    if x2 > x1 and y2 > y1:
+                    if (x2 - x1) > min_box_norm and (y2 - y1) > min_box_norm:
                         boxes.append([x1, y1, x2, y2])
 
         image_paths.append(img_path)
@@ -201,6 +212,49 @@ def load_xview_detection_split(
     return image_paths, boxes_list
 
 
+def _augment_nadir_boxes(
+    x: torch.Tensor,
+    boxes: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Lossless nadir satellite D4 augmentations (H/V flips + 90-deg rotations) + mild radiometric jitter."""
+    # 1. Horizontal flip (x -> 1 - x)
+    if torch.rand(1).item() < 0.5:
+        x = torch.flip(x, dims=[2])
+        if boxes.numel() > 0:
+            x1 = 1.0 - boxes[:, 2]
+            x2 = 1.0 - boxes[:, 0]
+            boxes[:, 0], boxes[:, 2] = x1, x2
+
+    # 2. Vertical flip (y -> 1 - y)
+    if torch.rand(1).item() < 0.5:
+        x = torch.flip(x, dims=[1])
+        if boxes.numel() > 0:
+            y1 = 1.0 - boxes[:, 3]
+            y2 = 1.0 - boxes[:, 1]
+            boxes[:, 1], boxes[:, 3] = y1, y2
+
+    # 3. Exact 90/180/270 degree rotation (CCW: torch.rot90 on [H, W] dims=[1, 2])
+    k = int(torch.randint(0, 4, (1,)).item())
+    if k > 0:
+        x = torch.rot90(x, k=k, dims=[1, 2])
+        if boxes.numel() > 0:
+            x1, y1, x2, y2 = boxes[:, 0].clone(), boxes[:, 1].clone(), boxes[:, 2].clone(), boxes[:, 3].clone()
+            if k == 1:  # (x, y) -> (y, 1 - x)
+                boxes = torch.stack([y1, 1.0 - x2, y2, 1.0 - x1], dim=1)
+            elif k == 2:  # (x, y) -> (1 - x, 1 - y)
+                boxes = torch.stack([1.0 - x2, 1.0 - y2, 1.0 - x1, 1.0 - y1], dim=1)
+            elif k == 3:  # (x, y) -> (1 - y, x)
+                boxes = torch.stack([1.0 - y2, x1, 1.0 - y1, x2], dim=1)
+
+    # 4. Mild brightness/contrast jitter (sensor exposure invariance)
+    if torch.rand(1).item() < 0.5:
+        gain = 0.88 + 0.24 * torch.rand(1).item()
+        bias = -0.04 + 0.08 * torch.rand(1).item()
+        x = (x * gain + bias).clamp_(0.0, 1.0)
+
+    return x.contiguous(), boxes
+
+
 class XViewDetectionDataset(Dataset):
     """PyTorch Dataset returning 640x640 RGB [0, 1] tensors and aligned [N, 4] xyxy boxes in [0, 1]."""
 
@@ -209,10 +263,14 @@ class XViewDetectionDataset(Dataset):
         image_paths: Sequence[Union[str, Path]],
         boxes_list: Sequence[np.ndarray],
         img_size: int = 640,
+        augment: bool = False,
+        min_box_px: float = 0.0,
     ) -> None:
         self.image_paths = [Path(p) for p in image_paths]
         self.boxes_list = list(boxes_list)
         self.img_size = int(img_size)
+        self.augment = bool(augment)
+        self.min_box_px = float(min_box_px)
 
     def __len__(self) -> int:
         return len(self.image_paths)
@@ -224,7 +282,10 @@ class XViewDetectionDataset(Dataset):
         with Image.open(self.image_paths[index]) as img:
             img = img.convert("RGB")
             w, h = img.size
-            if (h, w) == (s, s):
+            if w < 10 or h < 10:
+                arr = np.zeros((s, s, 3), dtype=np.float32)
+                boxes = np.zeros((0, 4), dtype=np.float32)
+            elif (h, w) == (s, s):
                 arr = np.asarray(img, dtype=np.float32) / 255.0
             elif h <= s and w <= s:
                 canvas = np.zeros((s, s, 3), dtype=np.float32)
@@ -237,8 +298,15 @@ class XViewDetectionDataset(Dataset):
                 img = img.resize((s, s), Image.BILINEAR)
                 arr = np.asarray(img, dtype=np.float32) / 255.0
 
+        if self.min_box_px > 0.0 and len(boxes) > 0:
+            min_norm = self.min_box_px / float(s)
+            keep = ((boxes[:, 2] - boxes[:, 0]) >= min_norm) & ((boxes[:, 3] - boxes[:, 1]) >= min_norm)
+            boxes = boxes[keep]
+
         x = torch.from_numpy(arr).permute(2, 0, 1).contiguous()
         y = torch.from_numpy(boxes)
+        if self.augment:
+            x, y = _augment_nadir_boxes(x, y)
         return x, y
 
 

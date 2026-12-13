@@ -19,6 +19,7 @@ from src.dataset import (
 )
 from src.models import (
     YOLOv8Detector,
+    _decode_grid_xyxy,
     build_model,
     compute_vit_detection_loss,
     decode_vit_boxes,
@@ -60,7 +61,7 @@ def _make_xview_distill_loaders(
     val_paths, val_labels = load_xview_split(data_config, "val", project_root=root, max_samples=max_samples)
 
     train_loader = DataLoader(
-        XViewVehicleDataset(train_paths, train_labels, img_size=img_size),
+        XViewVehicleDataset(train_paths, train_labels, img_size=img_size, augment=True),
         batch_size=batch_size,
         shuffle=True,
         num_workers=num_workers,
@@ -369,12 +370,12 @@ def distill_dino_to_student(
     if teacher_weights and teacher_weights.is_file():
         ckpt = torch.load(teacher_weights, map_location=device, weights_only=True)
         sd = ckpt.get("model_state_dict", ckpt)
-        if "det_head.0.weight" in sd:
+        if set(sd.keys()) == set(teacher.state_dict().keys()):
             teacher.load_state_dict(sd)
             teacher.to(device).eval()
             print(f"[DINO->Student] Loaded fine-tuned DINOv2 teacher from: {teacher_weights}")
         else:
-            print(f"[DINO->Student] WARNING: Ignoring legacy classifier checkpoint ({teacher_weights}); using fresh DINOv2Detector.")
+            print(f"[DINO->Student] WARNING: Ignoring incompatible checkpoint ({teacher_weights}); using fresh DINOv2Detector.")
     else:
         print(
             "[DINO->Student] WARNING: No fine-tuned DINOv2 checkpoint found under checkpoints/vit_teacher_xview*/best.pt. "
@@ -394,9 +395,10 @@ def distill_dino_to_student(
     train_paths, train_boxes = load_xview_detection_split(data_config, "train", project_root=root, max_samples=max_samples)
     val_paths, val_boxes = load_xview_detection_split(data_config, "val", project_root=root, max_samples=max_samples)
     num_workers = int(dcfg.get("num_workers", 2))
+    min_train_px = float(config.get("xview", {}).get("min_train_box_px", 2.0))
 
     train_loader = DataLoader(
-        XViewDetectionDataset(train_paths, train_boxes, img_size=student_img_size),
+        XViewDetectionDataset(train_paths, train_boxes, img_size=student_img_size, augment=True, min_box_px=min_train_px),
         batch_size=batch_size,
         shuffle=True,
         num_workers=num_workers,
@@ -404,7 +406,7 @@ def distill_dino_to_student(
         collate_fn=xview_detection_collate,
     )
     val_loader = DataLoader(
-        XViewDetectionDataset(val_paths, val_boxes, img_size=student_img_size),
+        XViewDetectionDataset(val_paths, val_boxes, img_size=student_img_size, augment=False, min_box_px=0.0),
         batch_size=batch_size,
         shuffle=False,
         num_workers=num_workers,
@@ -414,6 +416,7 @@ def distill_dino_to_student(
     print(f"[DINO->Student] Train: {len(train_paths)} imgs | Val: {len(val_paths)} imgs | chip={student_img_size}x{student_img_size}")
 
     optimizer = torch.optim.AdamW(student.parameters(), lr=lr, weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, n_epochs), eta_min=1e-6)
     teacher_grid_scale = float(getattr(teacher, "grid_scale", 1.0))
     student_grid_scale = float(getattr(student, "grid_scale", 1.0))
 
@@ -429,19 +432,34 @@ def distill_dino_to_student(
             images = images.to(device)
             optimizer.zero_grad()
 
-            s_map = student(images)
+            s_map = student(images).float()
             with torch.no_grad():
-                t_map = _align_teacher_map(teacher(images), s_map.shape[-2:], teacher_grid_scale)
+                t_map = _align_teacher_map(teacher(images).float(), s_map.shape[-2:], teacher_grid_scale)
 
             gt_loss, _ = compute_vit_detection_loss(s_map, targets, grid_scale=student_grid_scale)
-            t_prob = torch.sigmoid(t_map[:, 0] / temp)
-            obj_distill = F.binary_cross_entropy_with_logits(s_map[:, 0] / temp, t_prob) * (temp ** 2)
-            box_distill = F.smooth_l1_loss(torch.sigmoid(s_map[:, 1:]), torch.sigmoid(t_map[:, 1:]))
-            loss = hard_w * gt_loss + soft_w * (obj_distill + box_distill)
+
+            # Foreground-focused objectness + decoded-box distillation (normalized by foreground mass)
+            t_prob = torch.sigmoid(t_map[:, 0])
+            fg_weight = torch.where(t_prob > 0.05, t_prob, t_prob.pow(2.0) * 0.5)
+            t_soft = torch.sigmoid(t_map[:, 0] / temp)
+            obj_distill = (
+                (F.binary_cross_entropy_with_logits(s_map[:, 0] / temp, t_soft, reduction="none") * fg_weight).sum()
+                / fg_weight.sum().clamp(min=1.0)
+            ) * (temp ** 2)
+
+            _, s_boxes = _decode_grid_xyxy(s_map, grid_scale=student_grid_scale)
+            _, t_boxes = _decode_grid_xyxy(t_map, grid_scale=1.0)
+            w_box = t_prob.reshape(s_map.size(0), -1, 1)
+            box_distill = (F.smooth_l1_loss(s_boxes, t_boxes, reduction="none") * w_box).sum() / w_box.sum().clamp(min=1.0)
+
+            loss = hard_w * gt_loss + soft_w * (obj_distill + 5.0 * box_distill)
 
             loss.backward()
+            torch.nn.utils.clip_grad_norm_(student.parameters(), max_norm=10.0)
             optimizer.step()
             running_loss += float(loss.item())
+
+        scheduler.step()
 
         train_loss = running_loss / max(1, len(train_loader))
         vm = evaluate_vit_detector(student, val_loader, device)

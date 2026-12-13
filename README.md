@@ -27,9 +27,9 @@ All training, distillation, and evaluation pipelines share the exact same **Kagg
 - **Coherent inverse-frequency loss weighting (`class_weight: "auto"`):** computed automatically from the training split appearance rate (`w_bg = 0.817`, `w_vehicle = 1.290` for binary cross-entropy; `cls = 1.29` for YOLOv8).
 - **Scale-preserving `640×640` preprocessing:** border chips smaller than `640×640` are zero-padded rather than stretched, preserving exact ground-sample distance (`0.3 m/px`) and bounding-box geometry.
 
-| Labeled xView `640×640` Training Batch (`vehicle`) | YOLOv8 Validation Predictions (`640×640`) |
+| Labeled xView `640×640` Training Batch (`vehicle`) | YOLOv8s Validation Predictions (`640×640`) |
 | :---: | :---: |
-| ![xView 640x640 Training Batch](checkpoints/yolov8_vehicle_20261207_174607/train_batch1.jpg) | ![YOLOv8 Validation Predictions](checkpoints/yolov8_vehicle_20261207_174607/val_batch0_pred.jpg) |
+| ![xView 640x640 Training Batch](checkpoints/yolov8_vehicle_20261213_121506/train_batch1.jpg) | ![YOLOv8 Validation Predictions](checkpoints/yolov8_vehicle_20261213_121506/val_batch0_pred.jpg) |
 
 ---
 
@@ -39,11 +39,11 @@ All training, distillation, and evaluation pipelines share the exact same **Kagg
 flowchart TD
     DATA["Kaggle xView Dataset (640x640 RGB, 15 road classes -> single 'vehicle' class)"]
 
-    DATA --> T_YOLO["Track A Teacher: YOLOv8n Detector (640x640, cls=1.29 auto)"]
-    DATA --> T_DINO["Track B Teacher: DINOv2 ViT-B/14 Detector (87.5M params, last 3 blocks unfrozen)"]
+    DATA --> T_YOLO["Track A Teacher: YOLOv8s Detector (640x640, cls=1.295 auto)"]
+    DATA --> T_DINO["Track B Teacher: Multi-Scale DINOv2 ViT-B/14 (layers [5,8,11], stride-7, 87.6M params)"]
 
     T_YOLO -->|"Soft-Logit KL + Balanced CE Distillation"| S_CNN["Track A Student: MobileNet CNN (~270k params, ~264 KB INT8)"]
-    T_DINO -->|"Dense Objectness + Box Distillation + Focal/CIoU"| S_VIT["Track B Student: TinyViT Detector (~290k params, 16x16 patches, ~283 KB INT8)"]
+    T_DINO -->|"FG Objectness + Decoded-Box Distillation + Varifocal/CIoU"| S_VIT["Track B Student: Hybrid TinyViT FPN (~632k params, stride-8, ~617 KB INT8)"]
 
     S_CNN -->|"Best Epoch -> best.pt + student_best.onnx"| EVAL["Fair Comparison on xView Val/Test (mAP50, mAP50-95, F1, Params, ONNX Size)"]
     S_VIT -->|"Best Epoch -> best.pt + student_best.onnx"| EVAL
@@ -55,10 +55,10 @@ flowchart TD
 
 | Track | Role | Architecture | Input | Parameters | Checkpoint / Export |
 | :--- | :--- | :--- | :---: | :---: | :--- |
-| **Track A (CNN)** | Teacher | `YOLOv8n` (`YOLOv8Detector`) | `640×640` | `~3.0M` | `checkpoints/yolov8_vehicle_<ts>/weights/best.pt` |
+| **Track A (CNN)** | Teacher | `YOLOv8s` (`YOLOv8Detector`) | `640×640` | `11.1M` | `checkpoints/yolov8_vehicle_<ts>/weights/best.pt` |
 | **Track A (CNN)** | Student | `MobileNet` (`DepthwiseSeparableConv`) | `640×640` | `270,146` | `checkpoints/cnn_from_yolov8_<ts>/best.pt` + `student_best.onnx` |
-| **Track B (ViT)** | Teacher | `DINOv2Detector` (`dinov2_vitb14_reg`, last 3 blocks unfrozen) | `640×640` (`+4 px` pad → `644×644`) | `87.5M` (`22.2M` trainable) | `checkpoints/vit_teacher_xview_<ts>/best.pt` |
-| **Track B (ViT)** | Student | `TinyViT` (3 Transformer blocks, `40×40` patch grid) | `640×640` | `289,541` | `checkpoints/vit_from_foundation_<ts>/best.pt` + `student_best.onnx` |
+| **Track B (ViT)** | Teacher | `DINOv2Detector` (`dinov2_vitb14_reg`, layers `[5,8,11]`, last 4 blocks unfrozen, stride 7) | `640×640` (`+4 px` pad → `644×644`) | `87.6M` (`29.4M` trainable) | `checkpoints/vit_teacher_xview_<ts>/best.pt` |
+| **Track B (ViT)** | Student | `TinyViT` (Hybrid Conv-Stem + 4-layer ViT + Stride-8 Skip-FPN, `80×80` grid) | `640×640` | `631,621` | `checkpoints/vit_from_foundation_<ts>/best.pt` + `student_best.onnx` |
 
 > Every training and distillation run automatically creates a **new timestamped run directory** (`<run_name>_YYYYMMDD_HHMMSS`) without overwriting previous runs. Distillation automatically selects the latest teacher checkpoint (`teacher_weights: "auto"`), restores the student's **best epoch**, and exports `student_best.onnx` validated with `onnx.checker`.
 
@@ -66,19 +66,24 @@ flowchart TD
 
 ## 4. Current Teacher Training Results (xView `640×640`)
 
-### Track A Teacher — YOLOv8n (`yolov8_vehicle_20261207_174607`)
-Trained on unified `vehicle` (`640×640`, `cls=1.29`):
-- **mAP@50:** `47.91%` | **mAP@50-95:** `16.46%` | **Precision:** `60.07%` | **Recall:** `50.09%`
+| Teacher Model | Run | mAP@50 (Prev → New) | mAP@50-95 (Prev → New) | Key Upgrades |
+| :--- | :--- | :---: | :---: | :--- |
+| **YOLOv8s** (`Track A`) | `yolov8_vehicle_20261213_121506` | `47.91%` → **`62.41%`** (`+14.50 pts`) | `16.46%` → **`24.61%`** (`+8.15 pts`) | `yolov8s.pt`, `warmup_bias_lr=0.0` (AdamW), tight `scale=0.20`, `flipud=0.5`, `<2px` train filter |
+| **DINOv2 ViT-B/14** (`Track B`) | `vit_teacher_xview_20261213_022816` | `26.40%` → **`58.64%`** (`+32.24 pts`) | `7.04%` → **`21.13%`** (`+14.09 pts`) | Multi-scale `[5,8,11]`, stride-7 upsampling (`92×92`), D4 nadir augs, differential LR (`2e-5` / `5e-4`), fp32 Varifocal + CIoU |
 
-| YOLOv8 Training & Validation Curves | Precision–Recall Curve |
+### Track A Teacher — YOLOv8s (`yolov8_vehicle_20261213_121506`, 30 epochs)
+Trained on unified `vehicle` (`640×640`, `cls=1.295`):
+- **Best mAP@50:** `62.41%` (Epoch 24) | **Best mAP@50-95:** `24.61%` (Epoch 30) | **Precision:** `73.57%` | **Recall:** `61.44%`
+
+| YOLOv8s Training & Validation Curves | Precision–Recall Curve |
 | :---: | :---: |
-| ![YOLOv8 Results](checkpoints/yolov8_vehicle_20261207_174607/results.png) | ![YOLOv8 PR Curve](checkpoints/yolov8_vehicle_20261207_174607/BoxPR_curve.png) |
+| ![YOLOv8s Results](checkpoints/yolov8_vehicle_20261213_121506/results.png) | ![YOLOv8s PR Curve](checkpoints/yolov8_vehicle_20261213_121506/BoxPR_curve.png) |
 
-### Track B Teacher — DINOv2 ViT-B/14 Detector (`vit_teacher_xview_20261208_142153`)
-Fine-tuned with the **last 3 transformer blocks + final norm + dense bbox head unfrozen** (`22.2M` trainable params, Focal + CIoU loss):
-- **Epoch 1 → Epoch 5:** Val Loss `3.14 → 2.84` | **mAP@50:** `13.01% → 24.07%` | **mAP@50-95:** `2.63% → 5.82%`
+### Track B Teacher — Multi-Scale DINOv2 ViT-B/14 Detector (`vit_teacher_xview_20261213_022816`, 25 epochs)
+Fine-tuned with **multi-layer feature fusion `[5, 8, 11]`**, **2× upsampling to `92×92` (stride 7)**, and the **last 4 transformer blocks + norm unfrozen** (`29.4M` trainable params, differential LR `2e-5` / `5e-4`, fp32 Varifocal + CIoU + L1):
+- **Epoch 1 → Epoch 25:** Val Loss `3.32 → 2.85` | **Best mAP@50:** `58.64%` (Epoch 21; `58.58%` at Ep. 25) | **Best mAP@50-95:** `21.13%` (Epoch 23; `21.13%` at Ep. 25)
 
-![DINOv2 Teacher Detection Curves](checkpoints/vit_teacher_xview_20261208_142153/training_curves.png)
+![DINOv2 Teacher Detection Curves](checkpoints/vit_teacher_xview_20261213_022816/training_curves.png)
 
 ---
 
