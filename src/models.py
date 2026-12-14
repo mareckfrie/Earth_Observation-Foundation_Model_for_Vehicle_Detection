@@ -9,11 +9,11 @@ import torch.nn.functional as F
 
 
 # ==============================================================================
-# 1. MobileNet (CNN Student / Baseline)
+# 1. MobileNet Stride-8 FPN Detector (CNN Student / Baseline, 80x80 bbox grid)
 # ==============================================================================
 
 class DepthwiseSeparableConv(nn.Module):
-    """Depthwise + pointwise convolution block."""
+    """Depthwise 3x3 + pointwise 1x1 convolution block."""
 
     def __init__(self, in_ch: int, out_ch: int, stride: int = 1) -> None:
         super().__init__()
@@ -31,39 +31,75 @@ class DepthwiseSeparableConv(nn.Module):
 
 
 class MobileNet(nn.Module):
-    """Lightweight MobileNet CNN for binary vehicle or chip classification."""
+    """Lightweight MobileNet + Stride-8 Skip-FPN bounding-box detector (~605k params, ONNX/TensorRT ready)."""
 
     def __init__(
         self,
-        num_classes: int = 2,
+        num_classes: int = 1,
+        img_size: int = 640,
         in_channels: int = 3,
-        dropout: float = 0.3,
+        dropout: float = 0.1,
         width_mult: float = 1.0,
     ) -> None:
         super().__init__()
         self.num_classes = num_classes
-        c = lambda ch: max(8, int(round(ch * width_mult)))
+        self.img_size = int(img_size)
+        self.grid_size = self.img_size // 8
+        self.grid_scale = 1.0
+        c = lambda ch: max(16, int(round(ch * width_mult)))
 
-        self.features = nn.Sequential(
+        # Stride-8 stage (640 -> 320 -> 160 -> 80)
+        self.stage_s8 = nn.Sequential(
             nn.Conv2d(in_channels, c(32), kernel_size=3, stride=2, padding=1, bias=False),
             nn.BatchNorm2d(c(32)),
             nn.ReLU(inplace=True),
             DepthwiseSeparableConv(c(32), c(64), stride=1),
-            DepthwiseSeparableConv(c(64), c(128), stride=2),
+            DepthwiseSeparableConv(c(64), c(96), stride=2),
+            DepthwiseSeparableConv(c(96), c(96), stride=1),
+            DepthwiseSeparableConv(c(96), c(128), stride=2),
             DepthwiseSeparableConv(c(128), c(128), stride=1),
+        )
+        # Stride-16 stage (80 -> 40)
+        self.stage_s16 = nn.Sequential(
             DepthwiseSeparableConv(c(128), c(256), stride=2),
             DepthwiseSeparableConv(c(256), c(256), stride=1),
-            DepthwiseSeparableConv(c(256), c(512), stride=2),
-            nn.AdaptiveAvgPool2d(1),
         )
-        self.head = nn.Sequential(
-            nn.Flatten(),
-            nn.Dropout(dropout),
-            nn.Linear(c(512), num_classes),
+        # Stride-32 stage (40 -> 20)
+        self.stage_s32 = nn.Sequential(
+            DepthwiseSeparableConv(c(256), c(384), stride=2),
+            DepthwiseSeparableConv(c(384), c(384), stride=1),
         )
 
+        # Lightweight top-down Skip-FPN back to 80x80 (stride 8)
+        self.lat32 = nn.Sequential(
+            nn.Conv2d(c(384), c(128), kernel_size=1, bias=False),
+            nn.BatchNorm2d(c(128)),
+            nn.ReLU(inplace=True),
+        )
+        self.lat16 = nn.Sequential(
+            nn.Conv2d(c(256), c(128), kernel_size=1, bias=False),
+            nn.BatchNorm2d(c(128)),
+            nn.ReLU(inplace=True),
+        )
+        self.fpn16 = DepthwiseSeparableConv(c(128), c(128), stride=1)
+        self.fpn8 = DepthwiseSeparableConv(c(128), c(96), stride=1)
+        self.det_head = _make_det_head(c(96), c(96))
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.head(self.features(x))
+        if not torch.jit.is_tracing() and x.shape[-2:] != (self.img_size, self.img_size):
+            x = F.interpolate(x, size=(self.img_size, self.img_size), mode="bilinear", align_corners=False)
+
+        s8 = self.stage_s8(x)        # (B, 128, 80, 80)
+        s16 = self.stage_s16(s8)     # (B, 256, 40, 40)
+        s32 = self.stage_s32(s16)    # (B, 384, 20, 20)
+
+        p16 = self.fpn16(
+            F.interpolate(self.lat32(s32), scale_factor=2.0, mode="bilinear", align_corners=False) + self.lat16(s16)
+        )
+        p8 = self.fpn8(
+            F.interpolate(p16, scale_factor=2.0, mode="bilinear", align_corners=False) + s8
+        )
+        return self.det_head(p8)     # (B, 5, 80, 80)
 
 
 # ==============================================================================
@@ -116,8 +152,8 @@ class YOLOv8Detector:
         return self.model.val(data=str(data_yaml), imgsz=imgsz)
 
     @torch.no_grad()
-    def predict_vehicle_logits(self, images: torch.Tensor, imgsz: int = 640) -> torch.Tensor:
-        """Convert max YOLOv8 vehicle detection confidence per image into 2-class logits (B, 2)."""
+    def _forward_raw(self, images: torch.Tensor, imgsz: int = 640) -> torch.Tensor:
+        """Run raw Ultralytics detection graph on GPU/CPU tensors in [0, 1], returning (B, 4+C, N)."""
         raw = self.model.model
         if self._raw_device != images.device:
             raw.to(images.device).eval()
@@ -128,9 +164,102 @@ class YOLOv8Detector:
         x = images
         if x.shape[-2:] != (imgsz, imgsz):
             x = F.interpolate(x, size=(imgsz, imgsz), mode="bilinear", align_corners=False)
-
         out = raw(x)
-        pred = out[0] if isinstance(out, (tuple, list)) else out
+        return (out[0] if isinstance(out, (tuple, list)) else out).float()
+
+    @torch.no_grad()
+    def predict_grid_targets(
+        self,
+        images: torch.Tensor,
+        target_hw: Tuple[int, int] = (80, 80),
+        imgsz: int = 640,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Project multi-scale YOLOv8 P3/P4/P5 predictions onto a dense (B, H_g, W_g) grid for bbox distillation.
+
+        Returns:
+            t_logit: (B, H_g, W_g) teacher objectness logits
+            t_prob:  (B, H_g, W_g) teacher vehicle probabilities in (0, 1)
+            t_boxes: (B, H_g * W_g, 4) teacher normalized [x1, y1, x2, y2] boxes in [0, 1]
+        """
+        pred = self._forward_raw(images, imgsz=imgsz)  # (B, 4+C, N_anchors)
+        b = pred.shape[0]
+        box_xywh = pred[:, :4, :] / float(imgsz)
+        prob = pred[:, 4:, :].amax(dim=1, keepdim=True)  # (B, 1, N_anchors)
+        packed = torch.cat([box_xywh, prob], dim=1)      # (B, 5, N_anchors)
+
+        # Match exact anchor count across standard (8,16,32) or P2 (4,8,16,32) heads
+        levels: List[torch.Tensor] = []
+        offset = 0
+        strides = (4, 8, 16, 32) if packed.shape[-1] == sum((imgsz // s) ** 2 for s in (4, 8, 16, 32)) else (8, 16, 32)
+        for s in strides:
+            gh, gw = imgsz // s, imgsz // s
+            n_lvl = gh * gw
+            lvl_map = packed[:, :, offset : offset + n_lvl].reshape(b, 5, gh, gw)
+            offset += n_lvl
+            if (gh, gw) != target_hw:
+                lvl_map = F.interpolate(lvl_map, size=target_hw, mode="nearest")
+            levels.append(lvl_map)
+
+        stacked = torch.stack(levels, dim=1)  # (B, L, 5, H_g, W_g)
+        best_lvl = stacked[:, :, 4].argmax(dim=1, keepdim=True).unsqueeze(2).expand(-1, -1, 5, -1, -1)
+        fused = stacked.gather(1, best_lvl).squeeze(1)  # (B, 5, H_g, W_g)
+
+        xc, yc, bw, bh = fused[:, 0], fused[:, 1], fused[:, 2], fused[:, 3]
+        x1 = (xc - 0.5 * bw).clamp(0.0, 1.0)
+        y1 = (yc - 0.5 * bh).clamp(0.0, 1.0)
+        x2 = (xc + 0.5 * bw).clamp(0.0, 1.0)
+        y2 = (yc + 0.5 * bh).clamp(0.0, 1.0)
+        t_boxes = torch.stack([x1, y1, x2, y2], dim=-1).reshape(b, -1, 4)
+
+        t_prob = fused[:, 4].clamp(1e-5, 1.0 - 1e-5)
+        t_logit = torch.logit(t_prob)
+        return t_logit, t_prob, t_boxes
+
+    @torch.no_grad()
+    def predict_boxes(
+        self,
+        images: torch.Tensor,
+        imgsz: int = 640,
+        conf_threshold: float = 0.01,
+        iou_threshold: float = 0.45,
+        max_det: int = 300,
+    ) -> Tuple[List[torch.Tensor], List[torch.Tensor]]:
+        """Decode raw YOLOv8 predictions into NMS-filtered normalized [x1, y1, x2, y2] boxes & scores."""
+        from torchvision.ops import nms
+
+        pred = self._forward_raw(images, imgsz=imgsz)
+        boxes_out: List[torch.Tensor] = []
+        scores_out: List[torch.Tensor] = []
+        for i in range(pred.shape[0]):
+            scores = pred[i, 4:].amax(dim=0)
+            keep = scores >= conf_threshold
+            if not keep.any():
+                boxes_out.append(torch.zeros((0, 4), device=images.device))
+                scores_out.append(torch.zeros((0,), device=images.device))
+                continue
+            xywh = pred[i, :4, keep].T / float(imgsz)
+            scores = scores[keep]
+            boxes = torch.stack(
+                [
+                    (xywh[:, 0] - 0.5 * xywh[:, 2]).clamp(0.0, 1.0),
+                    (xywh[:, 1] - 0.5 * xywh[:, 3]).clamp(0.0, 1.0),
+                    (xywh[:, 0] + 0.5 * xywh[:, 2]).clamp(0.0, 1.0),
+                    (xywh[:, 1] + 0.5 * xywh[:, 3]).clamp(0.0, 1.0),
+                ],
+                dim=-1,
+            )
+            if scores.numel() > 1000:
+                top_idx = torch.topk(scores, 1000).indices
+                boxes, scores = boxes[top_idx], scores[top_idx]
+            nms_idx = nms(boxes, scores, iou_threshold)[:max_det]
+            boxes_out.append(boxes[nms_idx])
+            scores_out.append(scores[nms_idx])
+        return boxes_out, scores_out
+
+    @torch.no_grad()
+    def predict_vehicle_logits(self, images: torch.Tensor, imgsz: int = 640) -> torch.Tensor:
+        """Legacy helper converting max YOLOv8 vehicle confidence per image into 2-class logits (B, 2)."""
+        pred = self._forward_raw(images, imgsz=imgsz)
         p_vehicle = pred[:, 4:, :].amax(dim=(1, 2)).clamp(1e-5, 1.0 - 1e-5)
         thresh = torch.tensor(self.conf_threshold, device=p_vehicle.device, dtype=p_vehicle.dtype).clamp(1e-5, 1.0 - 1e-5)
         z = (torch.logit(p_vehicle) - torch.logit(thresh)).clamp(-6.0, 6.0)
@@ -526,9 +655,10 @@ def build_model(
     if m_type == "mobilenet":
         cfg = model_cfg.get("mobilenet", {})
         model: nn.Module = MobileNet(
-            num_classes=int(cfg.get("num_classes", 2)),
+            num_classes=int(cfg.get("num_classes", 1)),
+            img_size=int(cfg.get("img_size", config.get("xview", {}).get("img_size", 640))),
             in_channels=int(cfg.get("in_channels", 3)),
-            dropout=float(cfg.get("dropout", 0.3)),
+            dropout=float(cfg.get("dropout", 0.1)),
             width_mult=float(cfg.get("width_mult", 1.0)),
         )
         return model.to(device) if device else model

@@ -350,7 +350,7 @@ def train_yolo(
 
 
 # ==============================================================================
-# 2. Dedicated Training: MobileNet CNN (xView @ 640x640)
+# 2. Dedicated Training: MobileNet Stride-8 Bbox Detector (xView @ 640x640)
 # ==============================================================================
 
 def train_mobilenet(
@@ -360,63 +360,19 @@ def train_mobilenet(
     epochs: Optional[int] = None,
     save_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Train MobileNet CNN baseline on Kaggle xView unified vehicle classification."""
-    seed_everything(int(config.get("system", {}).get("seed", 42)))
-    device = get_device(config.get("system", {}).get("device", "cuda"))
-    data_config = _get_xview_config(config, data_config)
-
-    cfg = config.get("training", {}).get("mobilenet", {})
-    paths_cfg = config.get("paths", {})
-    img_size = int(cfg.get("img_size", config.get("xview", {}).get("img_size", 640)))
-    batch_size = int(cfg.get("batch_size", 8))
-    lr = float(cfg.get("learning_rate", 1e-3))
-    weight_decay = float(cfg.get("weight_decay", 1e-4))
-    n_epochs = int(epochs if epochs is not None else cfg.get("epochs", 15))
-    patience = int(cfg.get("patience", 5))
-    run_name = str(cfg.get("run_name", "mobilenet_xview"))
-
-    train_loader, val_loader, train_labels = _make_xview_loaders(
-        config,
-        data_config,
-        img_size=img_size,
-        batch_size=batch_size,
-        num_workers=int(cfg.get("num_workers", 2)),
-        max_samples=max_samples,
-    )
-
-    model = build_model(config, device=device, model_type="mobilenet")
-    class_weights = compute_balanced_class_weights(train_labels, device, override=cfg.get("class_weight", "auto"))
-    print(
-        f"[MobileNet] Device={device} | Params={sum(p.numel() for p in model.parameters()):,} | "
-        f"loss_weights=[bg={class_weights[0]:.3f}, vehicle={class_weights[1]:.3f}] | lr={lr} | epochs={n_epochs}"
-    )
-
-    loss_fn = nn.CrossEntropyLoss(weight=class_weights)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
-
-    base_ckpt_dir = Path(save_dir) if save_dir else Path(paths_cfg.get("checkpoints_dir", "checkpoints"))
-    ckpt_dir = create_run_dir(base_ckpt_dir, run_name)
-    out_dir = Path(paths_cfg.get("outputs_dir", "outputs"))
-    print(f"[MobileNet] Run directory: {ckpt_dir}")
-
-    return _run_classification_loop(
-        model=model,
-        train_loader=train_loader,
-        val_loader=val_loader,
-        loss_fn=loss_fn,
-        optimizer=optimizer,
-        device=device,
-        epochs=n_epochs,
-        patience=patience,
-        checkpoints_dir=ckpt_dir,
-        outputs_dir=out_dir,
+    """Train MobileNet Stride-8 FPN bounding-box detector on Kaggle xView with mAP50 & mAP95."""
+    return _train_grid_detector(
         config=config,
-        tag=ckpt_dir.name,
+        model_type="mobilenet",
+        data_config=data_config,
+        max_samples=max_samples,
+        epochs=epochs,
+        save_dir=save_dir,
     )
 
 
 # ==============================================================================
-# 3. Dedicated Training: ViT (DINOv2 Teacher or Compact ViT Student @ 640x640)
+# 3. Dedicated Training: ViT (DINOv2 Teacher or TinyViT Student @ 640x640)
 # ==============================================================================
 
 def train_vit(
@@ -427,24 +383,44 @@ def train_vit(
     epochs: Optional[int] = None,
     save_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Train/fine-tune ViT bbox detector (DINOv2 with last 3 blocks unfrozen, or TinyViT) with mAP50/mAP95."""
+    """Train/fine-tune ViT bbox detector (DINOv2 multi-scale teacher or Hybrid TinyViT student) with mAP50/mAP95."""
+    model_type = "vit_teacher" if role == "teacher" else "vit_student"
+    return _train_grid_detector(
+        config=config,
+        model_type=model_type,
+        data_config=data_config,
+        max_samples=max_samples,
+        epochs=epochs,
+        save_dir=save_dir,
+    )
+
+
+def _train_grid_detector(
+    config: Dict[str, Any],
+    model_type: str,
+    data_config: Optional[Dict[str, Any]] = None,
+    max_samples: Optional[int] = None,
+    epochs: Optional[int] = None,
+    save_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Shared dense-grid bbox training loop for MobileNet, DINOv2 Teacher, and TinyViT Student."""
     seed_everything(int(config.get("system", {}).get("seed", 42)))
     device = get_device(config.get("system", {}).get("device", "cuda"))
     data_config = _get_xview_config(config, data_config)
     root = config.get("_project_root")
 
-    model_type = "vit_teacher" if role == "teacher" else "vit_student"
     cfg = config.get("training", {}).get(model_type, {})
     paths_cfg = config.get("paths", {})
 
     img_size = int(cfg.get("img_size", config.get("xview", {}).get("img_size", 640)))
     min_train_px = float(config.get("xview", {}).get("min_train_box_px", 2.0))
     batch_size = int(cfg.get("batch_size", 8))
-    lr = float(cfg.get("learning_rate", 5e-4 if role == "teacher" else 1e-3))
+    default_lr = 5e-4 if model_type == "vit_teacher" else 1e-3
+    lr = float(cfg.get("learning_rate", default_lr))
     backbone_lr = float(cfg.get("backbone_lr", lr * 0.05))
     warmup_epochs = int(cfg.get("warmup_epochs", 1))
     weight_decay = float(cfg.get("weight_decay", 1e-4))
-    n_epochs = int(epochs if epochs is not None else cfg.get("epochs", 25))
+    n_epochs = int(epochs if epochs is not None else cfg.get("epochs", 20))
     patience = int(cfg.get("patience", 6))
     run_name = str(cfg.get("run_name", f"{model_type}_xview"))
     num_workers = int(cfg.get("num_workers", 2))

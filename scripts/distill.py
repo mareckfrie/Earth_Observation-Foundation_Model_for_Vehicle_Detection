@@ -60,7 +60,7 @@ def main() -> None:
 
     if args.pipeline == "all" and cnn_metrics and vit_metrics:
         print("=== Distilled Students Summary ===")
-        print(f"CNN <- YOLOv8  | F1={cnn_metrics.get('f1', 0.0):.2%} | Acc={cnn_metrics.get('accuracy', 0.0):.2%} | ONNX={cnn_metrics.get('onnx_path')}")
+        print(f"CNN <- YOLOv8  | mAP50={cnn_metrics.get('map50', 0.0):.2%} | mAP95={cnn_metrics.get('map95', 0.0):.2%} | ONNX={cnn_metrics.get('onnx_path')}")
         print(f"ViT <- DINOv2  | mAP50={vit_metrics.get('map50', 0.0):.2%} | mAP95={vit_metrics.get('map95', 0.0):.2%} | ONNX={vit_metrics.get('onnx_path')}")
 
 

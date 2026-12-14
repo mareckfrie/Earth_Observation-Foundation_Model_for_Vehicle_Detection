@@ -188,8 +188,32 @@ def knowledge_distillation(
     return student, best_metrics
 
 
+def evaluate_yolo_detector(
+    teacher: YOLOv8Detector,
+    dataloader: DataLoader,
+    device: torch.device,
+    imgsz: int = 640,
+    conf_threshold: float = 0.01,
+) -> Dict[str, float]:
+    """Evaluate YOLOv8 teacher on a detection DataLoader and return mAP50 and mAP95."""
+    all_pred_boxes: List[torch.Tensor] = []
+    all_pred_scores: List[torch.Tensor] = []
+    all_gt_boxes: List[torch.Tensor] = []
+
+    with torch.no_grad():
+        for images, targets in dataloader:
+            images = images.to(device)
+            boxes_b, scores_b = teacher.predict_boxes(images, imgsz=imgsz, conf_threshold=conf_threshold)
+            all_pred_boxes.extend(boxes_b)
+            all_pred_scores.extend(scores_b)
+            all_gt_boxes.extend(targets)
+
+    map_metrics = compute_detection_map(all_pred_boxes, all_pred_scores, all_gt_boxes)
+    return {"loss": 0.0, "map50": map_metrics["map50"], "map95": map_metrics["map95"]}
+
+
 # ==============================================================================
-# 2. Pipeline 1: YOLOv8 Teacher -> MobileNet Student (Kaggle xView @ 640x640)
+# 2. Pipeline 1: YOLOv8 Teacher -> MobileNet Bbox Student (mAP50 & mAP95)
 # ==============================================================================
 
 def distill_yolo_to_mobilenet(
@@ -199,7 +223,7 @@ def distill_yolo_to_mobilenet(
     epochs: Optional[int] = None,
     save_dir: Optional[Path] = None,
 ) -> Tuple[nn.Module, Dict[str, Any]]:
-    """Distill a trained YOLOv8 vehicle detector into a MobileNet CNN and export best epoch to ONNX."""
+    """Distill YOLOv8 bbox teacher into MobileNet Stride-8 FPN bbox detector, reporting mAP50/mAP95 & exporting ONNX."""
     seed_everything(int(config.get("system", {}).get("seed", 42)))
     device = get_device(config.get("system", {}).get("device", "cuda"))
     root = Path(config.get("_project_root", "."))
@@ -221,63 +245,152 @@ def distill_yolo_to_mobilenet(
     yolo_imgsz = int(dcfg.get("teacher_img_size", default_img_size))
     student_img_size = int(dcfg.get("student_img_size", default_img_size))
     batch_size = int(dcfg.get("batch_size", 8))
-    n_epochs = int(epochs if epochs is not None else dcfg.get("epochs", 15))
+    n_epochs = int(epochs if epochs is not None else dcfg.get("epochs", 20))
+    lr = float(dcfg.get("learning_rate", 1e-3))
+    temp = float(dcfg.get("temperature", 2.0))
+    soft_w = float(dcfg.get("soft_target_loss_weight", 0.5))
+    hard_w = float(dcfg.get("ce_loss_weight", 0.5))
     run_name = str(dcfg.get("run_name", "cnn_from_yolov8"))
     onnx_filename = str(dcfg.get("onnx_filename", "student_best.onnx"))
 
     run_dir = create_run_dir(save_dir or checkpoints_dir, run_name)
-    print(f"[YOLO->MobileNet] Run directory: {run_dir}")
-    print(f"[YOLO->MobileNet] Loading YOLOv8 teacher from: {teacher_weights} (imgsz={yolo_imgsz})")
+    print(f"[YOLO->MobileNet] Run directory: {run_dir}", flush=True)
+    print(f"[YOLO->MobileNet] Loading YOLOv8 bbox teacher from: {teacher_weights} (imgsz={yolo_imgsz})", flush=True)
 
     teacher = YOLOv8Detector(model_name=str(teacher_weights))
     student = build_model(config, device=device, model_type="mobilenet")
+    print(f"[YOLO->MobileNet] Student params={sum(p.numel() for p in student.parameters()):,}", flush=True)
 
-    train_loader, val_loader, train_labels = _make_xview_distill_loaders(
-        config,
-        data_config,
-        img_size=student_img_size,
+    if data_config is None:
+        yaml_path = config.get("xview", {}).get("data_yaml") or config.get("model", {}).get("yolov8", {}).get("yolo_data_yaml", "config/xview_yolo.yaml")
+        data_config = load_config(yaml_path)
+
+    train_paths, train_boxes = load_xview_detection_split(data_config, "train", project_root=root, max_samples=max_samples)
+    val_paths, val_boxes = load_xview_detection_split(data_config, "val", project_root=root, max_samples=max_samples)
+    num_workers = int(dcfg.get("num_workers", 2))
+    min_train_px = float(config.get("xview", {}).get("min_train_box_px", 2.0))
+
+    train_loader = DataLoader(
+        XViewDetectionDataset(train_paths, train_boxes, img_size=student_img_size, augment=True, min_box_px=min_train_px),
         batch_size=batch_size,
-        num_workers=int(dcfg.get("num_workers", 2)),
-        max_samples=max_samples,
+        shuffle=True,
+        num_workers=num_workers,
+        pin_memory=True,
+        collate_fn=xview_detection_collate,
     )
-    class_weights = compute_balanced_class_weights(train_labels, device, override=dcfg.get("class_weight", "auto"))
-    print(
-        f"[YOLO->MobileNet] Student params={sum(p.numel() for p in student.parameters()):,} | "
-        f"loss_weights=[bg={class_weights[0]:.3f}, vehicle={class_weights[1]:.3f}]"
+    val_loader = DataLoader(
+        XViewDetectionDataset(val_paths, val_boxes, img_size=student_img_size, augment=False, min_box_px=0.0),
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        pin_memory=True,
+        collate_fn=xview_detection_collate,
     )
+    print(f"[YOLO->MobileNet] Train: {len(train_paths)} imgs | Val: {len(val_paths)} imgs | chip={student_img_size}x{student_img_size}", flush=True)
 
-    teacher_logits_fn = lambda x: teacher.predict_vehicle_logits(x, imgsz=yolo_imgsz)
+    optimizer = torch.optim.AdamW(student.parameters(), lr=lr, weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, n_epochs), eta_min=1e-6)
+    scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
+    student_grid_scale = float(getattr(student, "grid_scale", 1.0))
 
-    student, metrics = knowledge_distillation(
-        teacher_logits_fn=teacher_logits_fn,
-        student=student,
-        train_loader=train_loader,
-        val_loader=val_loader,
-        learning_rate=float(dcfg.get("learning_rate", 1e-3)),
-        T=float(dcfg.get("temperature", 4.0)),
-        soft_target_loss_weight=float(dcfg.get("soft_target_loss_weight", 0.5)),
-        ce_loss_weight=float(dcfg.get("ce_loss_weight", 0.5)),
-        class_weights=class_weights,
-        device=device,
-        epochs=n_epochs,
-        target_class_idx=1,
-        run_dir=run_dir,
-        img_size=student_img_size,
-        onnx_filename=onnx_filename,
-        config=config,
-        tag="YOLO->MobileNet",
-    )
+    best_state = copy.deepcopy(student.state_dict())
+    best_epoch = 1
+    best_score = (-1.0, -1.0, float("-inf"))
+    best_metrics: Dict[str, Any] = {}
+    n_batches = len(train_loader)
+    log_every = max(1, n_batches // 5)
 
-    compare_models(
-        model1=teacher_logits_fn,
-        model2=student,
-        val_loader=val_loader,
-        device=device,
-        target_class_idx=1,
-        model1_name="YOLOv8 Teacher",
-        model2_name="MobileNet Student",
+    for epoch in range(1, n_epochs + 1):
+        student.train()
+        running_loss = 0.0
+        for step, (images, targets) in enumerate(train_loader, start=1):
+            images = images.to(device)
+            optimizer.zero_grad()
+
+            with torch.amp.autocast("cuda", enabled=device.type == "cuda"):
+                s_map_amp = student(images)
+            s_map = s_map_amp.float()
+
+            with torch.no_grad():
+                t_logit, t_prob, t_boxes = teacher.predict_grid_targets(
+                    images, target_hw=s_map.shape[-2:], imgsz=yolo_imgsz
+                )
+
+            gt_loss, _ = compute_vit_detection_loss(s_map, targets, grid_scale=student_grid_scale)
+
+            fg_weight = torch.where(t_prob > 0.05, t_prob, t_prob.pow(2.0) * 0.5)
+            t_soft = torch.sigmoid(t_logit / temp)
+            obj_distill = (
+                (F.binary_cross_entropy_with_logits(s_map[:, 0] / temp, t_soft, reduction="none") * fg_weight).sum()
+                / fg_weight.sum().clamp(min=1.0)
+            ) * (temp ** 2)
+
+            _, s_boxes = _decode_grid_xyxy(s_map, grid_scale=student_grid_scale)
+            w_box = t_prob.reshape(s_map.size(0), -1, 1)
+            box_distill = (F.smooth_l1_loss(s_boxes, t_boxes, reduction="none") * w_box).sum() / w_box.sum().clamp(min=1.0)
+
+            loss = hard_w * gt_loss + soft_w * (obj_distill + 5.0 * box_distill)
+
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(student.parameters(), max_norm=10.0)
+            scaler.step(optimizer)
+            scaler.update()
+
+            running_loss += float(loss.item())
+            if step % log_every == 0 or step == n_batches:
+                print(
+                    f"  [batch {step}/{n_batches}] loss={loss.item():.4f} "
+                    f"(gt={gt_loss.item():.3f}, obj_kd={obj_distill.item():.3f}, box_kd={box_distill.item():.3f})",
+                    flush=True,
+                )
+
+        scheduler.step()
+
+        train_loss = running_loss / max(1, n_batches)
+        vm = evaluate_vit_detector(student, val_loader, device)
+        print(
+            f"[YOLO->MobileNet] Epoch {epoch:02d}/{n_epochs:02d} | "
+            f"Train Loss: {train_loss:.4f} | Val Loss: {vm['loss']:.4f} | "
+            f"mAP50: {vm['map50']:.2%} | mAP95: {vm['map95']:.2%}",
+            flush=True,
+        )
+
+        score = (vm["map95"], vm["map50"], -vm["loss"])
+        if score > best_score:
+            best_score = score
+            best_epoch = epoch
+            best_state = copy.deepcopy(student.state_dict())
+            best_metrics = vm
+
+    student.load_state_dict(best_state)
+    best_metrics = dict(best_metrics)
+    best_metrics["best_epoch"] = best_epoch
+
+    pt_path = run_dir / "best.pt"
+    torch.save(
+        {"best_epoch": best_epoch, "model_state_dict": student.state_dict(), "config": config, "metrics": best_metrics},
+        pt_path,
     )
-    return student, metrics
+    print(f"[YOLO->MobileNet] Saved best epoch ({best_epoch}/{n_epochs}) to: {pt_path} ({pt_path.stat().st_size / 1024:.1f} KB)")
+    onnx_path = export_onnx(student, run_dir / onnx_filename, imgsz=student_img_size)
+    best_metrics["best_checkpoint"] = str(pt_path)
+    best_metrics["onnx_path"] = str(onnx_path)
+    best_metrics["run_dir"] = str(run_dir)
+
+    t_val = evaluate_yolo_detector(teacher, val_loader, device, imgsz=yolo_imgsz)
+    s_val = best_metrics
+    t_params = sum(p.numel() for p in teacher.model.model.parameters())
+    t_summary = f"{t_params:,} (~{t_params / 1024:.0f} KB INT8)"
+    print(f"\n{'Metric':<12} | {'YOLOv8 Teacher':<24} | {'MobileNet Student':<24} | {'Diff':<12}")
+    print("-" * 80)
+    for k in ("map50", "map95"):
+        v1, v2 = t_val[k], s_val[k]
+        print(f"{k.upper():<12} | {v1:<24.2%} | {v2:<24.2%} | {v2 - v1:+.2%}")
+    print(f"{'PARAMS':<12} | {t_summary:<24} | {_param_summary(student):<24} |")
+    print("-" * 80 + "\n")
+
+    return student, best_metrics
 
 
 # ==============================================================================
@@ -424,11 +537,13 @@ def distill_dino_to_student(
     best_epoch = 1
     best_score = (-1.0, -1.0, float("-inf"))
     best_metrics: Dict[str, Any] = {}
+    n_batches = len(train_loader)
+    log_every = max(1, n_batches // 5)
 
     for epoch in range(1, n_epochs + 1):
         student.train()
         running_loss = 0.0
-        for images, targets in train_loader:
+        for step, (images, targets) in enumerate(train_loader, start=1):
             images = images.to(device)
             optimizer.zero_grad()
 
@@ -458,6 +573,12 @@ def distill_dino_to_student(
             torch.nn.utils.clip_grad_norm_(student.parameters(), max_norm=10.0)
             optimizer.step()
             running_loss += float(loss.item())
+            if step % log_every == 0 or step == n_batches:
+                print(
+                    f"  [batch {step}/{n_batches}] loss={loss.item():.4f} "
+                    f"(gt={gt_loss.item():.3f}, obj_kd={obj_distill.item():.3f}, box_kd={box_distill.item():.3f})",
+                    flush=True,
+                )
 
         scheduler.step()
 

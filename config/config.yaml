@@ -52,9 +52,10 @@ model:
     yolo_data_yaml: "config/xview_yolo.yaml"
 
   mobilenet:
-    num_classes: 2               # 0 = background, 1 = vehicle
+    num_classes: 1               # Single `vehicle` bbox detection class (stride-8 80x80 FPN)
+    img_size: 640
     in_channels: 3
-    dropout: 0.3
+    dropout: 0.1
     width_mult: 1.0
 
   vit_teacher:
@@ -92,12 +93,12 @@ training:
   mobilenet:
     run_name: "mobilenet_xview"
     img_size: 640
-    epochs: 15
+    epochs: 20
     batch_size: 8
     learning_rate: 0.001
+    warmup_epochs: 1
     weight_decay: 0.0001
-    class_weight: "auto"
-    patience: 5
+    patience: 6
     num_workers: 2
 
   vit_teacher:
@@ -132,13 +133,12 @@ distillation:
     teacher_weights: "auto"      # Auto-picks latest checkpoints/yolov8_vehicle*/weights/best.pt
     teacher_img_size: 640
     student_img_size: 640
-    epochs: 15
+    epochs: 20
     batch_size: 8
     learning_rate: 0.001
-    temperature: 4.0
+    temperature: 2.0
     soft_target_loss_weight: 0.5
     ce_loss_weight: 0.5
-    class_weight: "auto"
     num_workers: 2
     onnx_filename: "student_best.onnx"
 
