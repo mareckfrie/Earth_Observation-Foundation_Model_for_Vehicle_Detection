@@ -1,27 +1,62 @@
-# Space_DP — Satellite Vehicle Detection, Knowledge Distillation & Jetson Nano Deployment
+# Earth Observation — Satellite Vehicle Detection, Knowledge Distillation & Jetson Nano Deployment
 
-**Space_DP** is a lightweight PyTorch & Ultralytics pipeline for **onboard satellite vehicle detection** on **xView 640×640 WorldView-3 imagery** (`0.3 m` GSD). Its goal is to compare two distilled edge architectures—a **CNN distilled from YOLOv8** vs. a **Vision Transformer (TinyViT) distilled from a DINOv2 Foundation Model**—exported automatically to **ONNX** for FP16/INT8 **TensorRT** deployment on **NVIDIA Jetson Nano**.
+**This project** presents a lightweight AI pipeline for **onboard satellite vehicle detection** trained on **xView 640×640 WorldView-3 imagery** (@`0.3 m` GSD). Its goal is to compare two distilled edge architectures—a **MobileNet distilled from YOLOv8** vs. a **Vision Transformer (TinyViT) distilled from a DINOv2 Foundation Model**-choose the best—and export it to **ONNX** format for FP16/INT8 **OnnxRuntime** inference on **NVIDIA Jetson Nano**.
 
 ---
 
 ## 1. Mission & Motivation
 
-Following the first orbital demonstrations of compressed Earth-observation Foundation Models (such as Prithvi-EO-2.0 on Thales Alenia Space's IMAGIN-e payload), **Space_DP** investigates whether a compact Vision Transformer distilled from a Foundation Model (`DINOv2`) can rival or outperform a classic distilled CNN (`YOLOv8 → MobileNet`) for **satellite vehicle detection** (e.g. traffic monitoring and economic activity estimation) under strict edge hardware constraints (**NVIDIA Jetson Nano + TensorRT**).
+Following the first orbital demonstrations of compressed Earth-observation Foundation Models (such as Prithvi-EO-2.0 on Thales Alenia Space's IMAGIN-e payload), **this project** investigates whether a compact Vision Transformer distilled from a Foundation Model (`DINOv2`) can rival or outperform a classic distilled CNN (`YOLOv8 → MobileNet`) for **satellite vehicle detection** (e.g. traffic monitoring and economic activity estimation) under strict edge hardware constraints (**NVIDIA Jetson Nano + OnnxRuntime**).
+
+---
+## 2. Comparison & Knowledge Distillation Pipeline
+
+### Model Tracks Overview
+| Model | Role | Input | Output Grid | Output Tensor | Parameters | Size in ONNX INT8 format |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **`YOLOv8s`** | Teacher Track A | `640 × 640` | `80² + 40² + 20²` | `(B, 5, 8400)` | `11 135 987` | `11.4 MB` |
+| **`MobileNet`** | Student Track A | `640 × 640` | **`80 × 80`** (stride 8) | **`(B, 5, 80, 80)`** | **`608 485`** | **`727 KB`** |
+| **`DINOv2Detector`** | Teacher Track B | `644 × 644` (+4 pixels pad) | **`92 × 92`** (stride 7) | **`(B, 5, 92, 92)`** | `87 601 285` (`29.4M` already trained) | `96.2 MB` |
+| **`TinyViT`** | Student Track B | `640 × 640` | **`80 × 80`** (stride 8) | **`(B, 5, 80, 80)`** | **`631 621`** | **`1 024 KB`** |
+
+### Distillation Pipeline
+```mermaid
+flowchart LR
+    DATA["Kaggle xView Dataset to YOLO format (640x640 RGB, 15 truck classes -> unified into one 'large-vehicle' class)"]
+
+    DATA -->|"Training: classification + BBOX"| T_YOLO["Track A Teacher: YOLOv8s Detector "]
+    DATA -->|"Training: classification + BBOX"| T_DINO["Track B Teacher: DINOv2 ViT-B/14 "]
+
+    T_YOLO -->|"Knowledge Distillation"| S_CNN["Track A Student: MobileNet FPN Detector "]
+    T_DINO -->|"Knowledge Distillation"| S_VIT["Track B Student: Convolution + TinyViT FPN "]
+
+    S_CNN -->|"MobileNet: best.onnx"| EVAL["Comparaison on xView Val/Test ont these metrics: mAP50, mAP50-95, FPS, Latency"]
+    S_VIT -->|"TinyViT: best.onnx"| EVAL
+
+    EVAL --> TRT["OnnxRuntime Compilation (FP16 / INT8) -> NVIDIA Jetson Nano Benchmark"]
+```
+
 
 ---
 
-## 2. Dataset — Kaggle xView (`640×640`, Unified `vehicle` Class)
+## 3. Dataset — Kaggle xView (`640×640`, Unified `vehicle` Class)
 
-All training, distillation, and evaluation pipelines share the exact same **Kaggle xView** dataset (`config/xview_yolo.yaml` → `DATASET_MIDTERM/kaggle/input/xview-yolo-dataset`), tiled to native **`640×640` RGB chips** (`0.3 m` GSD WorldView-3).
+- link: https://www.kaggle.com/code/ollypowell/xview-dataset-to-yolo-and-coco-format
+- creator: Olly Powell
 
-| Split | Images | Images with ≥ 1 `vehicle` | `vehicle` Bounding Boxes | Native Resolution |
-| :--- | :---: | :---: | :---: | :---: |
-| **Train** | `19,844` | `7,693` (`38.8%`) | `211,557` | `≤ 640×640` (zero-padded to `640×640`) |
-| **Validation** | `2,480` | `951` (`38.3%`) | `28,745` | `≤ 640×640` (median box: `14×13 px`) |
-| **Test** | `2,482` | `979` (`39.4%`) | `25,592` | `≤ 640×640` |
+**This dataset was chosen because it brings YOLO BBOX on xView dataset.** xView has a consistant GSD of `0.3 m`, which i wanted to exploit to make this project close to real earth observation missions. This GSD of `0.3 m` created **some challenges** with the models we use in this project (**see section 6**).
+<div align="center">
 
-### Class Unification & Coherent Loss Weighting
-- **15 road-vehicle xView classes** are collapsed into a **single target class `vehicle`** (excluding railway cars):
+| *xView Sample `640×640`* |
+| :---: |
+
+![xView Sample 640x640](notebooks/img_2544_640_640.jpg) |
+</div>
+
+
+
+### Class Merge & Coherent Loss Weighting (vehicle/background)
+- **15 truck-vehicle xView classes** are merged into a **single target class `vehicle`** (excluding railway cars):
   - **Cars & Buses:** `4: Passenger Vehicle`, `5: Small Car`, `6: Bus`
   - **Trucks & Trailers:** `7: Pickup Truck`, `8: Utility Truck`, `9: Truck`, `10: Cargo Truck`, `11: Truck Tractor w/ Box Trailer`, `12: Truck Tractor`, `13: Trailer`, `14: Truck Tractor w/ Flatbed Trailer`, `15: Truck Tractor w/ Liquid Tank`, `16: Crane Truck`, `39: Dump Truck`, `40: Haul Truck`
 - **Coherent inverse-frequency loss weighting (`class_weight: "auto"`):** computed automatically from the training split appearance rate (`w_bg = 0.817`, `w_vehicle = 1.290` for binary cross-entropy; `cls = 1.29` for YOLOv8).
@@ -29,151 +64,65 @@ All training, distillation, and evaluation pipelines share the exact same **Kagg
 
 | Labeled xView `640×640` Training Batch (`vehicle`) | YOLOv8s Validation Predictions (`640×640`) |
 | :---: | :---: |
-| ![xView 640x640 Training Batch](checkpoints/yolov8_vehicle_20261213_121506/train_batch1.jpg) | ![YOLOv8 Validation Predictions](checkpoints/yolov8_vehicle_20261213_121506/val_batch0_pred.jpg) |
+| ![xView 640x640 Training Batch](checkpoints/yolov8_vehicle_20261213_121506/val_batch1_labels.jpg) | ![YOLOv8 Validation Predictions](checkpoints/yolov8_vehicle_20261213_121506/val_batch1_pred.jpg) |
 
 ---
 
-## 3. Comparison & Knowledge Distillation Pipeline
 
-```mermaid
-flowchart TD
-    DATA["Kaggle xView Dataset (640x640 RGB, 15 road classes -> single 'vehicle' class)"]
 
-    DATA --> T_YOLO["Track A Teacher: YOLOv8s Detector (640x640, cls=1.295 auto)"]
-    DATA --> T_DINO["Track B Teacher: Multi-Scale DINOv2 ViT-B/14 (layers [5,8,11], stride-7, 87.6M params)"]
+## 4. Training & Knowledge Distillation Results 
 
-    T_YOLO -->|"Soft-Logit KL + Balanced CE Distillation"| S_CNN["Track A Student: MobileNet CNN (~270k params, ~264 KB INT8)"]
-    T_DINO -->|"FG Objectness + Decoded-Box Distillation + Varifocal/CIoU"| S_VIT["Track B Student: Hybrid TinyViT FPN (~632k params, stride-8, ~617 KB INT8)"]
+### 4.1 Teachers Models
 
-    S_CNN -->|"Best Epoch -> best.pt + student_best.onnx"| EVAL["Fair Comparison on xView Val/Test (mAP50, mAP50-95, F1, Params, ONNX Size)"]
-    S_VIT -->|"Best Epoch -> best.pt + student_best.onnx"| EVAL
+| Teacher Model | Epochs | Params | Best mAP@50 | Best mAP@50-95 | Val Loss |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| **YOLOv8s** (`Track A`)  | `30` | `11.1M` | **`62.41%`** (Ep. 24) | **`24.61%`** (Ep. 30) | `1.94` (box) |
+| **DINOv2 ViT-B/14** (`Track B`)  | `25` | `87.6M` (`29.4M` trained) | **`58.64%`** (Ep. 21) | **`21.13%`** (Ep. 23) | `2.85` |
 
-    EVAL --> TRT["TensorRT Compilation (FP16 / INT8) -> NVIDIA Jetson Nano Benchmark"]
-```
+- **YOLOv8s (`Track A`):** Precision `73.57%` | Recall `61.44%` | `cls=1.295` (`warmup_bias_lr=0.0`, `scale=0.20`, `flipud=0.5`).
+- **DINOv2 ViT-B/14 (`Track B`):** Multi-layer fusion `[5, 8, 11]`, `2×` upsampling to `92×92` (`stride 7`), last 4 blocks unfrozen (`backbone_lr=2e-5`, `head_lr=5e-4`).
 
-### Model Tracks Overview
+| **YOLOv8s** `Training` & `Validation` Curves: `Loss`, `mAP50` & `mAP95` |
+| :---: |
+| ![YOLOv8s Results](checkpoints/yolov8_vehicle_20261213_121506/results.png) |
 
-| Track | Role | Architecture | Input | Parameters | Checkpoint / Export |
-| :--- | :--- | :--- | :---: | :---: | :--- |
-| **Track A (CNN)** | Teacher | `YOLOv8s` (`YOLOv8Detector`) | `640×640` | `11.1M` | `checkpoints/yolov8_vehicle_<ts>/weights/best.pt` |
-| **Track A (CNN)** | Student | `MobileNet` (`DepthwiseSeparableConv`) | `640×640` | `270,146` | `checkpoints/cnn_from_yolov8_<ts>/best.pt` + `student_best.onnx` |
-| **Track B (ViT)** | Teacher | `DINOv2Detector` (`dinov2_vitb14_reg`, layers `[5,8,11]`, last 4 blocks unfrozen, stride 7) | `640×640` (`+4 px` pad → `644×644`) | `87.6M` (`29.4M` trainable) | `checkpoints/vit_teacher_xview_<ts>/best.pt` |
-| **Track B (ViT)** | Student | `TinyViT` (Hybrid Conv-Stem + 4-layer ViT + Stride-8 Skip-FPN, `80×80` grid) | `640×640` | `631,621` | `checkpoints/vit_from_foundation_<ts>/best.pt` + `student_best.onnx` |
-
-> Every training and distillation run automatically creates a **new timestamped run directory** (`<run_name>_YYYYMMDD_HHMMSS`) without overwriting previous runs. Distillation automatically selects the latest teacher checkpoint (`teacher_weights: "auto"`), restores the student's **best epoch**, and exports `student_best.onnx` validated with `onnx.checker`.
-
----
-
-## 4. Current Teacher Training Results (xView `640×640`)
-
-| Teacher Model | Run | mAP@50 (Prev → New) | mAP@50-95 (Prev → New) | Key Upgrades |
-| :--- | :--- | :---: | :---: | :--- |
-| **YOLOv8s** (`Track A`) | `yolov8_vehicle_20261213_121506` | `47.91%` → **`62.41%`** (`+14.50 pts`) | `16.46%` → **`24.61%`** (`+8.15 pts`) | `yolov8s.pt`, `warmup_bias_lr=0.0` (AdamW), tight `scale=0.20`, `flipud=0.5`, `<2px` train filter |
-| **DINOv2 ViT-B/14** (`Track B`) | `vit_teacher_xview_20261213_022816` | `26.40%` → **`58.64%`** (`+32.24 pts`) | `7.04%` → **`21.13%`** (`+14.09 pts`) | Multi-scale `[5,8,11]`, stride-7 upsampling (`92×92`), D4 nadir augs, differential LR (`2e-5` / `5e-4`), fp32 Varifocal + CIoU |
-
-### Track A Teacher — YOLOv8s (`yolov8_vehicle_20261213_121506`, 30 epochs)
-Trained on unified `vehicle` (`640×640`, `cls=1.295`):
-- **Best mAP@50:** `62.41%` (Epoch 24) | **Best mAP@50-95:** `24.61%` (Epoch 30) | **Precision:** `73.57%` | **Recall:** `61.44%`
-
-| YOLOv8s Training & Validation Curves | Precision–Recall Curve |
-| :---: | :---: |
-| ![YOLOv8s Results](checkpoints/yolov8_vehicle_20261213_121506/results.png) | ![YOLOv8s PR Curve](checkpoints/yolov8_vehicle_20261213_121506/BoxPR_curve.png) |
-
-### Track B Teacher — Multi-Scale DINOv2 ViT-B/14 Detector (`vit_teacher_xview_20261213_022816`, 25 epochs)
-Fine-tuned with **multi-layer feature fusion `[5, 8, 11]`**, **2× upsampling to `92×92` (stride 7)**, and the **last 4 transformer blocks + norm unfrozen** (`29.4M` trainable params, differential LR `2e-5` / `5e-4`, fp32 Varifocal + CIoU + L1):
-- **Epoch 1 → Epoch 25:** Val Loss `3.32 → 2.85` | **Best mAP@50:** `58.64%` (Epoch 21; `58.58%` at Ep. 25) | **Best mAP@50-95:** `21.13%` (Epoch 23; `21.13%` at Ep. 25)
-
+| **Dinov2** `Training` & `Validation` Curves: `Loss`, `mAP50` & `mAP95` |
+| :---: | 
 ![DINOv2 Teacher Detection Curves](checkpoints/vit_teacher_xview_20261213_022816/training_curves.png)
+
+### 4.2 Knowledge Distillation & Student Models Results
+
+Both students are trained on the exact same **`80×80` (`stride 8`)** dense detection grid using **foreground-weighted teacher distillation**:
+- **Objectness distillation:** teacher probabilities weight the soft BCE loss (`t_prob` on foreground vs. `0.5 * t_prob²` on background) so the 99% background cells never drown out vehicles.
+- **Decoded box distillation:** `Smooth L1` loss directly on decoded `[x1, y1, x2, y2]` coordinates (`YOLOv8` `P3/P4/P5` projected to `80×80`; `DINOv2` `92×92` aligned to `80×80`), combined (`0.5 / 0.5`) with ground-truth `Varifocal + CIoU + L1` supervision.
+
+| Model | Track | Params | Compression | Best Epoch | mAP@50 | mAP@50-95 | Val Loss |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **MobileNet FPN** (`← YOLOv8s`) | `Track A Student` | **`608,485`** | **`18.3×` smaller** | `19 / 20` | **`51.35%`** | **`18.12%`** | `3.03` |
+| **TinyViT FPN** (`← DINOv2`) | `Track B Student` | **`631,621`** | **`138.7×` smaller** | *Pending* | *Pending* | *Pending* | *Pending* |
+
+> `MobileNet FPN` (`cnn_from_yolov8_20261214_224528`, `student_best.onnx = 2.32 MiB`) retains **`82.3%`** of the `YOLOv8s` teacher's `mAP@50` (`51.35%` vs `62.41%`) with **`18.3×` fewer parameters**.
 
 ---
 
 ## 5. Edge Deployment — NVIDIA Jetson Nano & TensorRT
 
-Both distillation pipelines automatically export the student's best epoch to **ONNX** (`student_best.onnx`, opset 17, verified numerically against PyTorch via `onnxruntime`).
 
-Next milestone on **NVIDIA Jetson Nano**:
-1. Compile each `student_best.onnx` into a **TensorRT** engine (`trtexec --onnx=student_best.onnx --saveEngine=student.engine --fp16` or `--int8`).
-2. Benchmark **latency (ms/frame)**, **throughput (FPS)**, **power/memory footprint**, and **detection accuracy** comparing **CNN (← YOLOv8)** vs. **TinyViT (← DINOv2)**.
 
 ---
 
-## 6. Training on Google Colab GPU (`notebooks/Colab_Training.ipynb`)
+## 6. Models Adaptations to xView
 
-To train directly on a **Google Colab GPU (T4 / L4 / A100)** without duplicating any training code, use **[notebooks/Colab_Training.ipynb](notebooks/Colab_Training.ipynb)**.
+**xView** has a consistant gsd of `0.3m`, which means that a `5m` **vehicle** appears to the model as a `16 pixels` object. In practice, median boxes are only `14×13 px`, and in dense parking lots two side-by-side cars have centers separated by just `8–12 px`. This creates several concrete constraints for our architectures:
 
-### Quick Colab Workflow
-1. **Push local changes** to GitHub (`git push`).
-2. **Upload xView once to Google Drive as a single `.zip`** (much faster than reading 25k loose files over Drive):
-   ```bash
-   cd DATASET_MIDTERM/kaggle/input && zip -r -q ~/xview-yolo-dataset.zip xview-yolo-dataset
-   ```
-   Upload `xview-yolo-dataset.zip` to `MyDrive/xview-yolo-dataset.zip`.
-3. **Open `notebooks/Colab_Training.ipynb` in Colab**:
-   - Enable GPU: `Runtime → Change runtime type → GPU` (T4 / L4 / A100).
-   - If the GitHub repo is private, add your GitHub PAT in Colab **Secrets** (key icon on the left) as `GITHUB_TOKEN` and toggle notebook access.
-4. **Run Cell 0 (Setup)**: clones/pulls the repo into `/content/Space_DP`, installs `ultralytics`, `onnx`, `onnxruntime`, `rasterio`, `pyyaml`, `kagglehub`, mounts Google Drive, unzips `xview-yolo-dataset.zip` onto the fast local SSD (`/content/xview-yolo-dataset`), and symlinks it to `DATASET_MIDTERM/kaggle/input/xview-yolo-dataset`.
-5. **Run any training cell** (live unbuffered output via `python -u`):
-   - Cell 1: `!python -u scripts/train.py --model yolov8`
-   - Cell 2: `!python -u scripts/train.py --model mobilenet`
-   - Cell 3: `!python -u scripts/train.py --model vit_teacher`
-   - Cell 4: `!python -u scripts/train.py --model vit_student`
-6. **Persist checkpoints to Google Drive** before the Colab runtime disconnects:
-   ```bash
-   cp -r /content/Space_DP/checkpoints/* /content/drive/MyDrive/Space_DP_checkpoints/
-   ```
+- **The stride bottleneck:** in a dense anchor-free detector, each grid cell predicts at most one box. A coarse `stride 16` (`40×40` grid, `16 px` per cell) merges neighboring cars into the same cell and caps recall. Moving down to **`stride 8` (`80×80`, `8 px` per cell)** for `MobileNet` and `TinyViT`—and **`stride 7` (`92×92`, `7 px` per cell)** via `2×` upsampling for `DINOv2`—gives each parked car its own distinct center cell.
+- **Why `TinyViT` is Hybrid (Conv-Stem + ViT + Skip-FPN):** running Transformer self-attention directly on `80×80` (`6,400` tokens) is `16×` heavier in compute and memory ($\mathcal{O}(N^2)$) than `40×40` (`1,600` tokens), while a raw `16×16` patch projection blurs `14 px` edges. Instead, `TinyViT` uses a progressive `3×3` Conv stem to preserve sharp local edges at `80×80`, runs 4 global attention layers at `40×40`, and fuses both via a `2×` Skip-FPN back to `80×80` (`631,621` params).
+- **Dense-chip memory spikes & tiny-box gradients:** outlier xView chips pack up to `1,056` vehicles in a single `640×640` tile (`744` in `val`), which caused `YOLOv8-P2` (`34k` anchors) to OOM inside `TaskAlignedAssigner`—leading us to `YOLOv8s` (`8,400` anchors) with `scale=0.20` (so `14 px` cars aren't shrunk to `7 px`) and `max_train_boxes_per_chip: 350`. On the ViT side, `fp16` `CIoU` underflowed on `w ≈ 0.025` boxes until we moved loss decoding to `float32` around a `16 px` log-scale prior (`BOX_PRIOR_NORM = 0.025`) with 3-cell multi-positive assignment and IoU-aware Varifocal loss.
+- **Fixed `0.30 m` GSD vs. variable-scale imagery:** because the models only see `0.30 m/px` during training, external datasets like DIOR (`800×800`, `0.10–1.0 m/px`) contain cars ranging from `6 px` to `60 px`. Our standalone ONNX script (`export_onnx/inference.py`) handles this at inference time with multi-scale `640×640` sliding-window tiling (`--scales auto`).
 
----
-
-## 7. Local Installation & CLI Usage
-
-### Installation
-```bash
-pip install -r requirements.txt
-# or editable package install
-pip install -e .
-```
-
-### Repository Structure
-```text
-Space_DP/
-├── config/
-│   ├── config.yaml                  # Master config (640x640, models, training, distillation)
-│   └── xview_yolo.yaml              # Kaggle xView splits & 15 unified road-vehicle classes
-├── notebooks/
-│   ├── Colab_Training.ipynb         # Ready-to-run Google Colab GPU training notebook
-│   ├── Baseline_CNN_MobileNet.ipynb # Exploratory notebook
-│   └── data_processing.ipynb        # Dataset visualization notebook
-├── scripts/
-│   ├── train.py                     # Unified training CLI (--model yolov8|mobilenet|vit_teacher|vit_student)
-│   ├── distill.py                   # Distillation + ONNX export CLI (--pipeline yolo_to_mobilenet|dino_to_student|all)
-│   └── evaluate.py                  # Evaluation & comparison CLI (mAP50/mAP95 for ViT, F1/IoU for CNN)
-├── src/
-│   ├── config.py                    # YAML loading & path resolution
-│   ├── dataset.py                   # XViewVehicleDataset, XViewDetectionDataset (640x640 zero-padding)
-│   ├── models.py                    # YOLOv8Detector, MobileNet, DINOv2Detector, TinyViT, build_model
-│   ├── training.py                  # Separated train_yolo, train_mobilenet, train_vit engines
-│   ├── distillation.py              # distill_yolo_to_mobilenet, distill_dino_to_student, evaluate_vit_detector
-│   └── utils.py                     # Auto class weights, mAP50/mAP95, create_run_dir, export_onnx
-├── checkpoints/                     # Timestamped runs (best.pt, student_best.onnx, training_curves.png)
-└── requirements.txt
-```
-
-### CLI Commands (from repository root)
-```bash
-# 1. Train teachers (and optional standalone baselines)
-python -u scripts/train.py --model yolov8
-python -u scripts/train.py --model vit_teacher
-python -u scripts/train.py --model mobilenet      # optional CNN baseline
-python -u scripts/train.py --model vit_student    # optional TinyViT baseline
-
-# 2. Run knowledge distillation (+ automatic best-epoch ONNX export)
-python -u scripts/distill.py --pipeline yolo_to_mobilenet
-python -u scripts/distill.py --pipeline dino_to_student
-python -u scripts/distill.py --pipeline all
-
-# 3. Evaluate checkpoints on xView val/test
-python scripts/evaluate.py --model vit_teacher --checkpoint checkpoints/<run>/best.pt \
-    --compare-model vit_student --compare-checkpoint checkpoints/<run>/best.pt
-python scripts/evaluate.py --model mobilenet --checkpoint checkpoints/<run>/best.pt
-```
-*(Add `--max-samples 32 --epochs 1` to any command for a fast local smoke test.)*
+| Stride | Grid (`640×640`) | Cell Size | Behavior on Dense xView Parking Lots | Used In |
+| :---: | :---: | :---: | :--- | :--- |
+| **`16`** | `40×40` | `16×16 px` | Too coarse — neighboring cars collide in 1 cell | `TinyViT` attention stage only |
+| **`14`** | `46×46` | `14×14 px` | Borderline — 1 car fills 1 token | Raw `DINOv2` backbone |
+| **`8`** | `80×80` | `8×8 px` | Sweet spot for edge — clean separation + fast TensorRT | `MobileNet`, `TinyViT`, `YOLOv8s P3` |
+| **`7`** | `92×92` | `7×7 px` | High-density teacher supervision (`2×` upsample) but big computational cost!! | `DINOv2Detector` output |
