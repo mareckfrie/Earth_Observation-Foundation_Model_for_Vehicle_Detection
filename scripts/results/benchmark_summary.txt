@@ -1,0 +1,20 @@
+======================================================================
+ Space_DP Edge / GPU Benchmark & Predictions Summary
+======================================================================
+ Host / Board     : fedora | Linux (x86_64) | Python 3.11.17 | ORT 1.32.0
+ Active Provider  : CPUExecutionProvider (requested: auto)
+ Model            : mobilenet_int8.onnx (674.5 KB | head=grid_det | out=['batch', 5, 80, 80])
+ Images / Passes  : 5 images (52 ONNX forward passes, warmup=5)
+----------------------------------------------------------------------
+ Pure Model Forward (640x640) :   13.24 ms mean |   13.39 ms median |   13.71 ms p95 |  75.55 FPS
+ End-to-End (Pre+Fwd+NMS)     :  271.55 ms mean |  301.02 ms median |  327.80 ms p95 |   3.68 FPS
+ Detections (conf>=0.25)      : 1391 vehicles total (278.20 vehicles/img)
+----------------------------------------------------------------------
+ Saved Artifacts  : /home/marius/Documents/NTUT/NTUT/Space_DP/export_onnx/results
+   - Metrics JSON : /home/marius/Documents/NTUT/NTUT/Space_DP/export_onnx/results/benchmark_metrics.json
+   - Summary TXT  : /home/marius/Documents/NTUT/NTUT/Space_DP/export_onnx/results/benchmark_summary.txt
+   - Boxes JSON   : /home/marius/Documents/NTUT/NTUT/Space_DP/export_onnx/results/predictions.json
+   - Summary CSV  : /home/marius/Documents/NTUT/NTUT/Space_DP/export_onnx/results/predictions_summary.csv
+   - Active Chips : /home/marius/Documents/NTUT/NTUT/Space_DP/export_onnx/results/positive_chips.csv
+   - Visual Preds : /home/marius/Documents/NTUT/NTUT/Space_DP/export_onnx/results/predictions
+======================================================================

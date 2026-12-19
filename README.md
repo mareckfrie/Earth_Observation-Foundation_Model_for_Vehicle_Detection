@@ -99,9 +99,11 @@ Both students are trained on the exact same **`80×80` (`stride 8`)** dense dete
 | Model | Track | Params | Compression | Best Epoch | mAP@50 | mAP@50-95 | Val Loss |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | **MobileNet FPN** (`← YOLOv8s`) | `Track A Student` | **`608,485`** | **`18.3×` smaller** | `19 / 20` | **`51.35%`** | **`18.12%`** | `3.03` |
-| **TinyViT FPN** (`← DINOv2`) | `Track B Student` | **`631,621`** | **`138.7×` smaller** | *Pending* | *Pending* | *Pending* | *Pending* |
+| **TinyViT FPN** (`← DINOv2`) | `Track B Student` | **`631,621`** | **`138.7×` smaller** | `19 / 20` | **`39.51%`** | **`12.69%`** | `3.28` |
 
-> `MobileNet FPN` (`cnn_from_yolov8_20261214_224528`, `student_best.onnx = 2.32 MiB`) retains **`82.3%`** of the `YOLOv8s` teacher's `mAP@50` (`51.35%` vs `62.41%`) with **`18.3×` fewer parameters**.
+> - **`MobileNet FPN`** (`cnn_from_yolov8_20261214_224528`, `student_best.onnx = 2.32 MiB`) retains **`82.3%`** of the `YOLOv8s` teacher's `mAP@50` (`51.35%` vs `62.41%`) with **`18.3×` fewer parameters**.
+> - **`TinyViT FPN`** (`vit_from_foundation_20261215_002111`, `student_best.onnx = 2.52 MiB`) retains **`67.4%`** of the `DINOv2` teacher's `mAP@50` (`39.51%` vs `58.64%`) despite an extreme **`138.7×` parameter reduction**.
+> - **Comparison takeaway (`~620k`-param edge budget):** `MobileNet FPN` outperforms `TinyViT FPN` by **`+11.84 pts` on `mAP@50`** and **`+5.43 pts` on `mAP@50-95`**, confirming that strong convolutional spatial inductive bias remains more data- and parameter-efficient than a non-pretrained sub-million-parameter Transformer for `~15 px` satellite targets.
 
 ---
 

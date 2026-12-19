@@ -1,0 +1,6 @@
+image,width,height,total_chips,positive_chips,num_vehicles,max_conf,forward_ms,e2e_ms
+louisiana_rural_wv2_8bit.tif,1300,1300,16,4,9,0.4295,214.92,334.37
+moscow_winter_wv_8bit.tif,1300,1300,9,9,132,0.5627,111.29,145.54
+paris_suburb_wv3_16bit.tif,1300,1300,9,9,77,0.6045,120.66,275.31
+vegas_intersection_wv3_16bit.tif,1300,1300,9,8,564,0.7252,120.76,301.02
+vegas_parking_wv3_16bit.tif,1300,1300,9,9,609,0.745,120.65,301.53

@@ -1,0 +1,51 @@
+{
+  "model": "mobilenet_int8.onnx",
+  "model_path": "/home/marius/Documents/NTUT/NTUT/Space_DP/export_onnx/mobilenet_int8.onnx",
+  "head_kind": "grid_det",
+  "input_shape": [
+    1,
+    3,
+    640,
+    640
+  ],
+  "output_shape": [
+    "batch",
+    5,
+    80,
+    80
+  ],
+  "size_kb": 674.48,
+  "hostname": "fedora",
+  "platform": "Linux (x86_64)",
+  "python_version": "3.11.17",
+  "onnxruntime_version": "1.32.0",
+  "requested_provider": "auto",
+  "active_provider": "CPUExecutionProvider",
+  "mode": "image_inference_benchmark",
+  "warmup_runs": 5,
+  "scales": "auto",
+  "conf_threshold": 0.25,
+  "iou_threshold": 0.45,
+  "num_images": 5,
+  "num_forward_passes": 52,
+  "total_vehicles_detected": 1391,
+  "mean_vehicles_per_image": 278.2,
+  "gpu_forward": {
+    "mean_ms": 13.236,
+    "median_ms": 13.393,
+    "std_ms": 0.457,
+    "min_ms": 12.067,
+    "max_ms": 13.786,
+    "p95_ms": 13.706,
+    "fps": 75.55
+  },
+  "end_to_end": {
+    "mean_ms": 271.553,
+    "median_ms": 301.022,
+    "std_ms": 65.735,
+    "min_ms": 145.541,
+    "max_ms": 334.366,
+    "p95_ms": 327.798,
+    "fps": 3.68
+  }
+}

@@ -130,17 +130,17 @@ def load_calibration_samples(config: dict, imgsz: int, n_samples: int) -> List[n
     return [rng.random((1, 3, imgsz, imgsz), dtype=np.float32) for _ in range(max(4, min(n_samples, 16)))]
 
 
-def export_fp32_model(model_type: str, ckpt_path: Optional[Path], config: dict, out_fp32: Path, imgsz: int) -> Path:
-    """Export the selected model to FP32 ONNX (opset 17)."""
+def export_fp32_model(model_type: str, ckpt_path: Optional[Path], config: dict, out_fp32: Path, imgsz: int, opset: int = 12) -> Path:
+    """Export the selected model to FP32 ONNX (default opset 12 for Jetson Nano JetPack 4.x compatibility)."""
     out_fp32.parent.mkdir(parents=True, exist_ok=True)
 
     if model_type == "yolov8":
         from ultralytics import YOLO
 
         weights = str(ckpt_path) if ckpt_path else config.get("model", {}).get("yolov8", {}).get("model_name", "yolov8s.pt")
-        print(f"[Export] Loading YOLOv8 from: {weights}")
+        print(f"[Export] Loading YOLOv8 from: {weights} (opset={opset})")
         yolo = YOLO(weights)
-        exported = Path(yolo.export(format="onnx", imgsz=imgsz, opset=17, dynamic=False))
+        exported = Path(yolo.export(format="onnx", imgsz=imgsz, opset=opset, simplify=True, dynamic=False))
         if exported.resolve() != out_fp32.resolve():
             shutil.move(str(exported), str(out_fp32))
         onnx.checker.check_model(str(out_fp32))
@@ -156,7 +156,7 @@ def export_fp32_model(model_type: str, ckpt_path: Optional[Path], config: dict, 
 
     model.eval()
 
-    # Pre-bake DINOv2 bicubic positional embeddings for fixed padded resolution so ONNX opset 17 exports cleanly
+    # Pre-bake DINOv2 bicubic positional embeddings for fixed padded resolution so ONNX exports cleanly
     if model_type == "vit_teacher" and hasattr(model, "backbone") and hasattr(model, "padded_size"):
         with torch.no_grad():
             ps = int(model.padded_size)
@@ -164,7 +164,7 @@ def export_fp32_model(model_type: str, ckpt_path: Optional[Path], config: dict, 
             dummy_tok = torch.zeros(1, 1 + n_patches, int(model.backbone.embed_dim))
             model.backbone.pos_embed = nn.Parameter(model.backbone.interpolate_pos_encoding(dummy_tok, ps, ps))
 
-    return export_onnx(model, out_fp32, imgsz=imgsz, opset_version=17)
+    return export_onnx(model, out_fp32, imgsz=imgsz, opset_version=opset)
 
 
 def quantize_to_int8(
@@ -175,11 +175,15 @@ def quantize_to_int8(
     config: dict,
     imgsz: int,
     calib_samples: int,
+    opset: int = 12,
 ) -> Path:
-    """Quantize an FP32 ONNX model to INT8 ONNX (static QDQ for edge CNN/TinyViT/YOLO, dynamic for 87M ViT-B)."""
+    """Quantize an FP32 ONNX model to INT8 ONNX while preserving the target opset (<=12 uses per-tensor)."""
     mode = quant_mode
     if mode == "auto":
         mode = "dynamic" if model_type == "vit_teacher" else "static"
+
+    # Per-channel QDQ requires ONNX opset >= 13; opset 12 (Jetson JetPack 4.x) must use per_channel=False
+    per_channel = opset >= 13
 
     with tempfile.TemporaryDirectory() as tmp_dir:
         prep_path = Path(tmp_dir) / "preprocessed.onnx"
@@ -194,12 +198,12 @@ def quantize_to_int8(
             quant_input = fp32_path
 
         if mode == "dynamic":
-            print(f"[ONNX INT8] Running dynamic INT8 weight quantization on {fp32_path.name}...")
+            print(f"[ONNX INT8] Running dynamic INT8 weight quantization on {fp32_path.name} (opset={opset}, per_channel={per_channel})...")
             quantize_dynamic(
                 model_input=str(quant_input),
                 model_output=str(int8_path),
                 op_types_to_quantize=["MatMul", "Gemm"],
-                per_channel=True,
+                per_channel=per_channel,
                 weight_type=QuantType.QInt8,
             )
         else:
@@ -216,7 +220,7 @@ def quantize_to_int8(
             samples = load_calibration_samples(config, imgsz=imgsz, n_samples=calib_samples)
             print(
                 f"[ONNX INT8] Running static QDQ INT8 quantization ({len(samples)} calibration chips, "
-                f"{len(exclude_nodes)} final head projection convs kept in FP32)..."
+                f"opset={opset}, per_channel={per_channel}, {len(exclude_nodes)} final head convs kept in FP32)..."
             )
             quantize_static(
                 model_input=str(quant_input),
@@ -227,11 +231,13 @@ def quantize_to_int8(
                 nodes_to_exclude=exclude_nodes,
                 activation_type=QuantType.QUInt8,
                 weight_type=QuantType.QInt8,
-                per_channel=True,
+                per_channel=per_channel,
             )
 
     onnx.checker.check_model(str(int8_path))
-    print(f"[ONNX INT8] Saved to: {int8_path} ({int8_path.stat().st_size / 1024:.1f} KB)")
+    m_out = onnx.load(str(int8_path))
+    op_ver = max((o.version for o in m_out.opset_import if o.domain in ("", "ai.onnx")), default=opset)
+    print(f"[ONNX INT8] Saved to: {int8_path} ({int8_path.stat().st_size / 1024:.1f} KB, opset={op_ver}, ir={m_out.ir_version})")
     return int8_path
 
 
@@ -281,6 +287,7 @@ def main() -> None:
     parser.add_argument("--output-dir", "-o", type=str, default=str(DEFAULT_EXPORT_DIR), help="Output directory (default: export_onnx/)")
     parser.add_argument("--name", type=str, default=None, help="Base filename without extension (default: model name)")
     parser.add_argument("--img-size", dest="img_size", type=int, default=None, help="Input size (default: 640)")
+    parser.add_argument("--opset", type=int, default=12, help="ONNX opset version (default: 12 for Jetson Nano JetPack 4.x)")
     parser.add_argument(
         "--quant-mode",
         dest="quant_mode",
@@ -291,6 +298,7 @@ def main() -> None:
     )
     parser.add_argument("--calib-samples", dest="calib_samples", type=int, default=32, help="xView calibration chips for static INT8")
     parser.add_argument("--skip-int8", dest="skip_int8", action="store_true", help="Export FP32 ONNX only")
+    parser.add_argument("--int8-only", dest="int8_only", action="store_true", help="Keep only the INT8 ONNX model in output_dir")
     args = parser.parse_args()
 
     model_type = MODEL_ALIASES[args.model.lower()]
@@ -308,7 +316,7 @@ def main() -> None:
     int8_path = None if args.skip_int8 else (out_dir / f"{base_name}_int8.onnx")
 
     ckpt_path = resolve_checkpoint(model_type, args.checkpoint, checkpoints_dir)
-    export_fp32_model(model_type, ckpt_path, config, fp32_path, imgsz=imgsz)
+    export_fp32_model(model_type, ckpt_path, config, fp32_path, imgsz=imgsz, opset=args.opset)
     gc.collect()
 
     if int8_path is not None:
@@ -320,10 +328,15 @@ def main() -> None:
             config=config,
             imgsz=imgsz,
             calib_samples=args.calib_samples,
+            opset=args.opset,
         )
         gc.collect()
 
     verify_exports(fp32_path, int8_path, imgsz=imgsz)
+
+    if args.int8_only and int8_path is not None and fp32_path.is_file():
+        fp32_path.unlink()
+        print(f"[Export] Removed intermediate FP32 model; kept only: {int8_path}")
 
 
 if __name__ == "__main__":
