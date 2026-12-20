@@ -1,0 +1,9 @@
+{
+  "model": "mobilenet_evk1000.xmodel",
+  "dpu_subgraphs": 1,
+  "input_fix_point": 6,
+  "output_fix_points": [
+    4
+  ],
+  "num_output_values": 32000
+}

@@ -1,0 +1,8 @@
+{
+    "lib": "libvart-dpu-runner.so",
+    "filename": "mobilenet_evk1000.xmodel",
+    "kernel": [
+        "subgraph_MobileNetDPU__MobileNetDPU_DepthwiseSeparableConv_fpn16__Sequential_block__Conv2d_0__ret_91"
+    ],
+    "target": "DPUCZDX8G_ISA1_B4096"
+}

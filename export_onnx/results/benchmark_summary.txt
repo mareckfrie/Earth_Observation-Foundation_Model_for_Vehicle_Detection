@@ -1,0 +1,21 @@
+======================================================================
+ Space_DP EVK1000 MPSoC (DPU / ARM Cortex-A53) Benchmark & Predictions
+======================================================================
+ Host / Board     : fedora | Linux (x86_64) | Python 3.11.17 | INT8 Fixed-Point (OpenCV-SIMD + NumPy, 200-chip calibrated)
+ Active Provider  : INT8_FixedPoint_ARM_PS (Cortex-A53, no ONNX needed) (requested: auto)
+ Model            : mobilenet_int8_arm.npz (499.4 KB | head=grid_det | out_nchw=[1, 5, 80, 80])
+ Images / Chips   : 1 images (9 chip forward passes, warmup=3)
+----------------------------------------------------------------------
+ INT8_ARM_PS      (per 640x640 chip) :  234.15 ms mean |  238.83 ms median |  263.49 ms p95 |   4.27 FPS
+ End-to-End (per input image)        : 2292.68 ms mean | 2292.68 ms median | 2292.68 ms p95 |   0.44 FPS
+ 4-Stage Mean     : read 136.2 ms | pre-process 17.4 ms | INT8_ARM_PS 2107.3 ms | post-process 31.6 ms
+ Detections (conf>=0.25)             : 579 vehicles total (579.00 vehicles/img)
+----------------------------------------------------------------------
+ Saved Artifacts  : /home/marius/Documents/NTUT/NTUT/Space_DP/export_onnx/results
+   - Metrics JSON : /home/marius/Documents/NTUT/NTUT/Space_DP/export_onnx/results/benchmark_metrics.json
+   - Summary TXT  : /home/marius/Documents/NTUT/NTUT/Space_DP/export_onnx/results/benchmark_summary.txt
+   - Boxes JSON   : /home/marius/Documents/NTUT/NTUT/Space_DP/export_onnx/results/predictions.json
+   - Summary CSV  : /home/marius/Documents/NTUT/NTUT/Space_DP/export_onnx/results/predictions_summary.csv
+   - Active Chips : /home/marius/Documents/NTUT/NTUT/Space_DP/export_onnx/results/positive_chips.csv
+   - Visual PNGs  : /home/marius/Documents/NTUT/NTUT/Space_DP/export_onnx/results/predictions
+======================================================================

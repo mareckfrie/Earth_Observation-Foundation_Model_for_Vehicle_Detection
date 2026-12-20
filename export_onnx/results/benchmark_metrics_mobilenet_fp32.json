@@ -1,0 +1,71 @@
+{
+  "model": "mobilenet_arm_ps.npz",
+  "model_path": "/home/marius/Documents/NTUT/NTUT/Space_DP/export_onnx/mobilenet_arm_ps.npz",
+  "head_kind": "grid_det",
+  "backend": "CPU_ARM_PS",
+  "runtime_version": "OpenCV-SIMD + NumPy-BLAS (FP32, no ONNX needed)",
+  "input_shape": [
+    1,
+    3,
+    640,
+    640
+  ],
+  "output_shape_nchw": [
+    1,
+    5,
+    80,
+    80
+  ],
+  "size_kb": 2212.39,
+  "hostname": "fedora",
+  "platform": "Linux (x86_64)",
+  "python_version": "3.11.17",
+  "requested_provider": "cpu",
+  "active_provider": "CPUExecutionProvider_NumPy_CV2 (ARM Cortex-A53 PS)",
+  "dpu_subgraph_count": null,
+  "input_fix_point": null,
+  "output_fix_points": [],
+  "dpu_hw_info": {},
+  "mode": "image_inference_benchmark",
+  "warmup_runs": 3,
+  "scales": "auto",
+  "conf_threshold": 0.25,
+  "iou_threshold": 0.45,
+  "num_images": 1,
+  "num_forward_passes": 16,
+  "network_per_chip": {
+    "mean_ms": 269.761,
+    "median_ms": 255.971,
+    "std_ms": 42.126,
+    "min_ms": 229.753,
+    "max_ms": 398.691,
+    "p95_ms": 348.981,
+    "fps": 3.71
+  },
+  "gpu_forward": {
+    "mean_ms": 269.761,
+    "median_ms": 255.971,
+    "std_ms": 42.126,
+    "min_ms": 229.753,
+    "max_ms": 398.691,
+    "p95_ms": 348.981,
+    "fps": 3.71
+  },
+  "end_to_end": {
+    "mean_ms": 4573.567,
+    "median_ms": 4573.567,
+    "std_ms": 0.0,
+    "min_ms": 4573.567,
+    "max_ms": 4573.567,
+    "p95_ms": 4573.567,
+    "fps": 0.22
+  },
+  "stage_breakdown_per_image_ms": {
+    "read_file_mean_ms": 35.31,
+    "preprocess_mean_ms": 217.21,
+    "network_mean_ms": 4316.17,
+    "postprocess_mean_ms": 4.6
+  },
+  "total_vehicles_detected": 15,
+  "mean_vehicles_per_image": 15.0
+}

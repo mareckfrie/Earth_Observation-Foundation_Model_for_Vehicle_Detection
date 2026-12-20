@@ -1,0 +1,2 @@
+image,width,height,total_chips,positive_chips,num_vehicles,max_conf,read_ms,preprocess_ms,network_ms,postprocess_ms,e2e_ms
+vegas_parking_wv3_16bit.tif,1300,1300,9,9,579,0.7982,136.18,17.45,2107.34,31.55,2292.68

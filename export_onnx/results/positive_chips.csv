@@ -1,0 +1,10 @@
+image,chip_id,row,col,x0_px,y0_px,x1_px,y1_px,center_lat,center_lon,num_vehicles,max_conf
+vegas_parking_wv3_16bit.tif,r0_c0,0,0,0,0,640,640,36.169554,-115.296124,23,0.6225
+vegas_parking_wv3_16bit.tif,r0_c1,0,1,330,0,970,640,36.169554,-115.295233,41,0.7311
+vegas_parking_wv3_16bit.tif,r0_c2,0,2,660,0,1300,640,36.169554,-115.294342,266,0.7773
+vegas_parking_wv3_16bit.tif,r1_c0,1,0,0,330,640,970,36.168663,-115.296124,24,0.7982
+vegas_parking_wv3_16bit.tif,r1_c1,1,1,330,330,970,970,36.168663,-115.295233,18,0.5312
+vegas_parking_wv3_16bit.tif,r1_c2,1,2,660,330,1300,970,36.168663,-115.294342,35,0.6514
+vegas_parking_wv3_16bit.tif,r2_c0,2,0,0,660,640,1300,36.167772,-115.296124,28,0.6792
+vegas_parking_wv3_16bit.tif,r2_c1,2,1,330,660,970,1300,36.167772,-115.295233,111,0.7773
+vegas_parking_wv3_16bit.tif,r2_c2,2,2,660,660,1300,1300,36.167772,-115.294342,33,0.6514

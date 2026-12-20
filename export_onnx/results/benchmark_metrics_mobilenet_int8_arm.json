@@ -1,0 +1,73 @@
+{
+  "model": "mobilenet_int8_arm.npz",
+  "model_path": "/home/marius/Documents/NTUT/NTUT/Space_DP/export_onnx/mobilenet_int8_arm.npz",
+  "head_kind": "grid_det",
+  "backend": "INT8_ARM_PS",
+  "runtime_version": "INT8 Fixed-Point (OpenCV-SIMD + NumPy, 200-chip calibrated)",
+  "input_shape": [
+    1,
+    640,
+    640,
+    3
+  ],
+  "output_shape_nchw": [
+    1,
+    5,
+    80,
+    80
+  ],
+  "size_kb": 499.35,
+  "hostname": "fedora",
+  "platform": "Linux (x86_64)",
+  "python_version": "3.11.17",
+  "requested_provider": "auto",
+  "active_provider": "INT8_FixedPoint_ARM_PS (Cortex-A53, no ONNX needed)",
+  "dpu_subgraph_count": null,
+  "input_fix_point": 6,
+  "output_fix_points": [
+    3
+  ],
+  "dpu_hw_info": {},
+  "mode": "image_inference_benchmark",
+  "warmup_runs": 3,
+  "scales": "auto",
+  "conf_threshold": 0.25,
+  "iou_threshold": 0.45,
+  "num_images": 1,
+  "num_forward_passes": 9,
+  "network_per_chip": {
+    "mean_ms": 234.149,
+    "median_ms": 238.829,
+    "std_ms": 27.807,
+    "min_ms": 180.168,
+    "max_ms": 264.13,
+    "p95_ms": 263.494,
+    "fps": 4.27
+  },
+  "gpu_forward": {
+    "mean_ms": 234.149,
+    "median_ms": 238.829,
+    "std_ms": 27.807,
+    "min_ms": 180.168,
+    "max_ms": 264.13,
+    "p95_ms": 263.494,
+    "fps": 4.27
+  },
+  "end_to_end": {
+    "mean_ms": 2292.677,
+    "median_ms": 2292.677,
+    "std_ms": 0.0,
+    "min_ms": 2292.677,
+    "max_ms": 2292.677,
+    "p95_ms": 2292.677,
+    "fps": 0.44
+  },
+  "stage_breakdown_per_image_ms": {
+    "read_file_mean_ms": 136.18,
+    "preprocess_mean_ms": 17.45,
+    "network_mean_ms": 2107.34,
+    "postprocess_mean_ms": 31.55
+  },
+  "total_vehicles_detected": 579,
+  "mean_vehicles_per_image": 579.0
+}
