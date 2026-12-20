@@ -1,12 +1,12 @@
 # Earth Observation — Satellite Vehicle Detection, Knowledge Distillation & Jetson Nano Deployment
 
-**This project** presents a lightweight AI pipeline for **onboard satellite vehicle detection** trained on **xView 640×640 WorldView-3 imagery** (@`0.3 m` GSD). Its goal is to compare two distilled edge architectures—a **MobileNet distilled from YOLOv8** vs. a **Vision Transformer (TinyViT) distilled from a DINOv2 Foundation Model**-choose the best—and export it to **ONNX** format for FP16/INT8 **OnnxRuntime** inference on **NVIDIA Jetson Nano**.
+**This project** presents a lightweight AI pipeline for **onboard satellite vehicle detection** trained on **xView 640×640 WorldView-3 imagery** (@`0.3 m` GSD). Its goal is to compare two distilled edge architectures—a **MobileNet distilled from YOLOv8** vs. a **Vision Transformer (TinyViT) distilled from a DINOv2 Foundation Model**-choose the best—and export it to **ONNX** format for FP16/INT8 inference on **EVK1000**.
 
 ---
 
 ## 1. Mission & Motivation
 
-Following the first orbital demonstrations of compressed Earth-observation Foundation Models (such as Prithvi-EO-2.0 on Thales Alenia Space's IMAGIN-e payload), **this project** investigates whether a compact Vision Transformer distilled from a Foundation Model (`DINOv2`) can rival or outperform a classic distilled CNN (`YOLOv8 → MobileNet`) for **satellite vehicle detection** (e.g. traffic monitoring and economic activity estimation) under strict edge hardware constraints (**NVIDIA Jetson Nano + OnnxRuntime**).
+Following the first orbital demonstrations of compressed Earth-observation Foundation Models (such as Prithvi-EO-2.0 on Thales Alenia Space's IMAGIN-e payload), **this project** investigates whether a compact Vision Transformer distilled from a Foundation Model (`DINOv2`) can rival or outperform a classic distilled CNN (`YOLOv8 → MobileNet`) for **satellite vehicle detection** (e.g. traffic monitoring and economic activity estimation) under strict edge hardware constraints (**EVK1000**).
 
 ---
 ## 2. Comparison & Knowledge Distillation Pipeline
@@ -107,7 +107,26 @@ Both students are trained on the exact same **`80×80` (`stride 8`)** dense dete
 
 ---
 
-## 5. Edge Deployment — NVIDIA Jetson Nano & TensorRT
+## 5. Edge Deployment — EVK1000 (running on DPU)
+
+### What is `mobilenet_evk1000.xmodel`?
+An **`.xmodel`** is the compiled binary graph produced by **Vitis AI 3.0** (`vai_q_pytorch` + `vai_c_xir`) for the **Xilinx Zynq UltraScale+ XCZU4EV** MPSoC (`DPUCZDX8G_ISA1_B4096` @ `300 MHz`, fingerprint `0x101000056010407`). Unlike ONNX/PyTorch, the FPGA DPU executes only **INT8 fixed-point** (`real = int8 × 2^-fix_point`, here `in=6`, `out=4`) and a fixed set of hardware operators:
+- **1-subgraph DPU adaptation (`best_dpu_relu.pt`):** `GELU` in the detection head and `bilinear` upsampling in the FPN were replaced by **`ReLU`** and **`nearest` upsampling** so the entire `608,485`-parameter `MobileNet` compiles into **1 single DPU subgraph** (`1,135.2 KB`, zero CPU bridge), executed natively via **VART/XIR** (`NHWC` INT8) while the 4× ARM Cortex-A53 PS handles GeoTIFF decoding, tiling, and NMS.
+
+### Onboard Benchmark (`evk1000`, `aarch64`, Vitis AI 3.0 VART/XIR)
+
+| Metric | Measured Value | Notes |
+| :--- | :---: | :--- |
+| **Model / Provider** | `mobilenet_evk1000.xmodel` (`1,135.2 KB`) | `VART_DPU` (`DPUCZDX8G_ISA1_B4096`, `1` DPU subgraph) |
+| **DPU Latency (per `640×640` chip)** | **`13.63 ms` mean** (`13.61 ms` median, `13.85 ms` p95) | **`73.37 FPS`** pure FPGA throughput (`16` chips, `3` warm-ups) |
+| **End-to-End Latency (full `1300×1300` GeoTIFF)** | **`1,622.06 ms`** (`0.62 FPS`) | `13` vehicles detected (`conf >= 0.25`) |
+
+| Pipeline Stage (per `1300×1300` image, `16` chips) | Mean Time (ms) | Share | Executed On |
+| :--- | :---: | :---: | :--- |
+| **Read File** (raw GeoTIFF decode) | `309.6 ms` | `19.1%` | ARM Cortex-A53 (CPU) |
+| **Pre-process** (tiling, resize, `INT8` quantize) | `977.6 ms` | `60.3%` | ARM Cortex-A53 (CPU) |
+| **DPU Inference** (`16 × 640×640` passes) | **`218.1 ms`** (`13.63 ms/chip`) | **`13.4%`** | **FPGA DPU (`B4096`)** |
+| **Post-process** (dequantize, decode, NMS) | `113.5 ms` | `7.0%` | ARM Cortex-A53 (CPU) |
 
 
 
