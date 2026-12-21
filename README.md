@@ -161,3 +161,12 @@ Across both teacher and distilled edge student tracks, the **CNN pipeline (`YOLO
 2. **Patchification vs. native `stride 8` resolution:** `DINOv2`'s `14×14` patch tokenization compresses an entire car into a single token (requiring `2×` upsampling to `92×92` just to separate adjacent cars), while `TinyViT` cannot afford `80×80` self-attention (`6,400` tokens, $\mathcal{O}(N^2)$). `MobileNet` operates natively at `stride 8` (`80×80`) with sharp `3×3` depthwise-separable convolutions.
 3. **Parameter & distillation efficiency at `< 1M` params:** Under a strict edge budget (`~620k` params), `MobileNet FPN` retains **`82.3%`** of its teacher's `mAP@50` (`+11.84 pts` over `TinyViT FPN`), whereas `TinyViT` loses much more (`67.4%` retention) because self-attention blocks are harder to distill from scratch than convolutional feature maps.
 4. **Hardware alignment (EVK1000 DPU):** Pure `Conv2d + BN + ReLU` maps directly to **1 single DPU subgraph** (`13.63 ms/chip`, `73.37 FPS` in `INT8` on `DPUCZDX8G B4096`), whereas Transformer `LayerNorm`, `GELU`, and attention operators force CPU fallbacks or graph splits on embedded FPGA accelerators.
+
+
+## 7-Further work
+One track for further work would be to put more work on the **TinyViT** training.
+- Training the **TinyViT** on satellite images to specialize him on the target geometry, and the specificity of satellite images
+- Freeze the backbone and distill the last layers on a **DINOv2** or a specialized Space Foundation model to achieve excellent results
+- Compare it again with the CNN track 
+
+That way the TinyViT would gain a basic recognition of the target geometry, and the power of global context comprehension by the distillation part.
