@@ -121,6 +121,10 @@ An **`.xmodel`** is the compiled binary graph produced by **Vitis AI 3.0** (`vai
 | **DPU Latency (per `640×640` chip)** | **`13.63 ms` mean** (`13.61 ms` median, `13.85 ms` p95) | **`73.37 FPS`** pure FPGA throughput (`16` chips, `3` warm-ups) |
 | **End-to-End Latency (full `1300×1300` GeoTIFF)** | **`1,622.06 ms`** (`0.62 FPS`) | `13` vehicles detected (`conf >= 0.25`) |
 
+---
+
+### Example: one tiff
+
 | Pipeline Stage (per `1300×1300` image, `16` chips) | Mean Time (ms) | Share | Executed On |
 | :--- | :---: | :---: | :--- |
 | **Read File** (raw GeoTIFF decode) | `309.6 ms` | `19.1%` | ARM Cortex-A53 (CPU) |
@@ -128,6 +132,8 @@ An **`.xmodel`** is the compiled binary graph produced by **Vitis AI 3.0** (`vai
 | **DPU Inference** (`16 × 640×640` passes) | **`218.1 ms`** (`13.63 ms/chip`) | **`13.4%`** | **FPGA DPU (`B4096`)** |
 | **Post-process** (dequantize, decode, NMS) | `113.5 ms` | `7.0%` | ARM Cortex-A53 (CPU) |
 
+
+![Final result of the model](results_evk/predictions/mobilenet_evk1000_paris_suburb_wv3_16bit.png)
 
 
 ---
