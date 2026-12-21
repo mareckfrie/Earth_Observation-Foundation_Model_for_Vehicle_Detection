@@ -1,6 +1,6 @@
-# Earth Observation — Satellite Vehicle Detection, Knowledge Distillation & Jetson Nano Deployment
+# Earth Observation — Satellite Vehicle Detection, Knowledge Distillation & EVK1000 DPU Deployment
 
-**This project** presents a lightweight AI pipeline for **onboard satellite vehicle detection** trained on **xView 640×640 WorldView-3 imagery** (@`0.3 m` GSD). Its goal is to compare two distilled edge architectures—a **MobileNet distilled from YOLOv8** vs. a **Vision Transformer (TinyViT) distilled from a DINOv2 Foundation Model**-choose the best—and export it for FP16/INT8 inference on **EVK1000 DPU**.
+**This project** presents a lightweight AI pipeline for **onboard satellite vehicle detection** trained on **xView 640×640 WorldView-3 imagery** (@`0.3 m` GSD). Its goal is to compare two distilled edge architectures—a **MobileNet distilled from YOLOv8** vs. a **Vision Transformer (TinyViT) distilled from a DINOv2 Foundation Model**—choose the best—and export it for **INT8 fixed-point** inference on the **EVK1000 DPU**.
 
 ---
 
@@ -15,25 +15,25 @@ Following the first orbital demonstrations of compressed Earth-observation Found
 | Model | Role | Input | Output Grid | Output Tensor | Parameters | Size in ONNX INT8 format |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
 | **`YOLOv8s`** | Teacher Track A | `640 × 640` | `80² + 40² + 20²` | `(B, 5, 8400)` | `11 135 987` | `11.4 MB` |
-| **`MobileNet`** | Student Track A | `640 × 640` | **`80 × 80`** (stride 8) | **`(B, 5, 80, 80)`** | **`608 485`** | **`727 KB`** |
-| **`DINOv2Detector`** | Teacher Track B | `644 × 644` (+4 pixels pad) | **`92 × 92`** (stride 7) | **`(B, 5, 92, 92)`** | `87 601 285` (`29.4M` already trained) | `96.2 MB` |
+| **`MobileNet`** | Student Track A | `640 × 640` | **`80 × 80`** (stride 8) | **`(B, 5, 80, 80)`** | **`608 485`** | **`727 KB`** (`1,135 KB` `.xmodel`) |
+| **`DINOv2Detector`** | Teacher Track B | `644 × 644` (+4 pixels pad) | **`92 × 92`** (stride 7) | **`(B, 5, 92, 92)`** | `87 601 285` (`29.4M` trained) | `96.2 MB` |
 | **`TinyViT`** | Student Track B | `640 × 640` | **`80 × 80`** (stride 8) | **`(B, 5, 80, 80)`** | **`631 621`** | **`1 024 KB`** |
 
 ### Distillation Pipeline
 ```mermaid
 flowchart LR
-    DATA["Kaggle xView Dataset to YOLO format (640x640 RGB, 15 truck classes -> unified into one 'large-vehicle' class)"]
+    DATA["Kaggle xView Dataset in YOLO format (640x640 RGB, 15 road-vehicle classes -> unified into one 'vehicle' class)"]
 
-    DATA -->|"Training: classification + BBOX"| T_YOLO["Track A Teacher: YOLOv8s Detector "]
-    DATA -->|"Training: classification + BBOX"| T_DINO["Track B Teacher: DINOv2 ViT-B/14 "]
+    DATA -->|"Training: classification + BBOX"| T_YOLO["Track A Teacher: YOLOv8s Detector"]
+    DATA -->|"Training: classification + BBOX"| T_DINO["Track B Teacher: DINOv2 ViT-B/14"]
 
-    T_YOLO -->|"Knowledge Distillation"| S_CNN["Track A Student: MobileNet FPN Detector "]
-    T_DINO -->|"Knowledge Distillation"| S_VIT["Track B Student: Convolution + TinyViT FPN "]
+    T_YOLO -->|"Knowledge Distillation"| S_CNN["Track A Student: MobileNet FPN Detector"]
+    T_DINO -->|"Knowledge Distillation"| S_VIT["Track B Student: Convolution + TinyViT FPN"]
 
-    S_CNN -->|"MobileNet: best.onnx"| EVAL["Comparaison on xView Val/Test ont these metrics: mAP50, mAP50-95, FPS, Latency"]
-    S_VIT -->|"TinyViT: best.onnx"| EVAL
+    S_CNN -->|"MobileNet: student_best.onnx"| EVAL["Comparison on xView Val/Test: mAP@50, mAP@50-95, FPS, Latency"]
+    S_VIT -->|"TinyViT: student_best.onnx"| EVAL
 
-    EVAL --> TRT["OnnxRuntime Compilation (FP16 / INT8) -> NVIDIA Jetson Nano Benchmark"]
+    EVAL --> DPU["Vitis AI 3.0 Compilation (INT8 .xmodel) -> EVK1000 DPU Benchmark"]
 ```
 
 
@@ -44,22 +44,21 @@ flowchart LR
 - link: https://www.kaggle.com/code/ollypowell/xview-dataset-to-yolo-and-coco-format
 - creator: Olly Powell
 
-**This dataset was chosen because it brings YOLO BBOX on xView dataset.** xView has a consistant GSD of `0.3 m`, which i wanted to exploit to make this project close to real earth observation missions. This GSD of `0.3 m` created **some challenges** with the models we use in this project (**see section 6**).
+**This dataset was chosen because it brings YOLO BBOX on xView dataset.** xView has a consistent GSD of `0.3 m`, which I wanted to exploit to make this project close to real earth observation missions. This GSD of `0.3 m` created **some challenges** with the models we use in this project (**see section 6**).
 <div align="center">
 
 | *xView Sample `640×640`* |
 | :---: |
-
-![xView Sample 640x640](notebooks/img_2544_640_640.jpg) |
+| ![xView Sample 640x640](notebooks/img_2544_640_640.jpg) |
 </div>
 
 
 
 ### Class Merge & Coherent Loss Weighting (vehicle/background)
-- **15 truck-vehicle xView classes** are merged into a **single target class `vehicle`** (excluding railway cars):
+- **15 road-vehicle xView classes** are merged into a **single target class `vehicle`** (excluding railway cars):
   - **Cars & Buses:** `4: Passenger Vehicle`, `5: Small Car`, `6: Bus`
   - **Trucks & Trailers:** `7: Pickup Truck`, `8: Utility Truck`, `9: Truck`, `10: Cargo Truck`, `11: Truck Tractor w/ Box Trailer`, `12: Truck Tractor`, `13: Trailer`, `14: Truck Tractor w/ Flatbed Trailer`, `15: Truck Tractor w/ Liquid Tank`, `16: Crane Truck`, `39: Dump Truck`, `40: Haul Truck`
-- **Coherent inverse-frequency loss weighting (`class_weight: "auto"`):** computed automatically from the training split appearance rate (`w_bg = 0.817`, `w_vehicle = 1.290` for binary cross-entropy; `cls = 1.29` for YOLOv8).
+- **Coherent inverse-frequency loss weighting (`class_weight: "auto"`):** computed automatically from the training split appearance rate (`w_bg = 0.817`, `w_vehicle = 1.290` for binary cross-entropy; `cls = 1.295` for YOLOv8).
 - **Scale-preserving `640×640` preprocessing:** border chips smaller than `640×640` are zero-padded rather than stretched, preserving exact ground-sample distance (`0.3 m/px`) and bounding-box geometry.
 
 | Labeled xView `640×640` Training Batch (`vehicle`) | YOLOv8s Validation Predictions (`640×640`) |
@@ -140,18 +139,18 @@ An **`.xmodel`** is the compiled binary graph produced by **Vitis AI 3.0** (`vai
 
 ## 6. Models Adaptations to xView
 
-**xView** has a consistant gsd of `0.3m`, which means that a `5m` **vehicle** appears to the model as a `16 pixels` object. In practice, median boxes are only `14×13 px`, and in dense parking lots two side-by-side cars have centers separated by just `8–12 px`. This creates several concrete constraints for our architectures:
+**xView** has a consistent GSD of `0.3 m`, which means that a `5 m` **vehicle** appears to the model as a `16 pixels` object. In practice, median boxes are only `14×13 px`, and in dense parking lots two side-by-side cars have centers separated by just `8–12 px`. This creates several concrete constraints for our architectures:
 
 - **The stride bottleneck:** in a dense anchor-free detector, each grid cell predicts at most one box. A coarse `stride 16` (`40×40` grid, `16 px` per cell) merges neighboring cars into the same cell and caps recall. Moving down to **`stride 8` (`80×80`, `8 px` per cell)** for `MobileNet` and `TinyViT`—and **`stride 7` (`92×92`, `7 px` per cell)** via `2×` upsampling for `DINOv2`—gives each parked car its own distinct center cell.
 - **Why `TinyViT` is Hybrid (Conv-Stem + ViT + Skip-FPN):** running Transformer self-attention directly on `80×80` (`6,400` tokens) is `16×` heavier in compute and memory ($\mathcal{O}(N^2)$) than `40×40` (`1,600` tokens), while a raw `16×16` patch projection blurs `14 px` edges. Instead, `TinyViT` uses a progressive `3×3` Conv stem to preserve sharp local edges at `80×80`, runs 4 global attention layers at `40×40`, and fuses both via a `2×` Skip-FPN back to `80×80` (`631,621` params).
 - **Dense-chip memory spikes & tiny-box gradients:** outlier xView chips pack up to `1,056` vehicles in a single `640×640` tile (`744` in `val`), which caused `YOLOv8-P2` (`34k` anchors) to OOM inside `TaskAlignedAssigner`—leading us to `YOLOv8s` (`8,400` anchors) with `scale=0.20` (so `14 px` cars aren't shrunk to `7 px`) and `max_train_boxes_per_chip: 350`. On the ViT side, `fp16` `CIoU` underflowed on `w ≈ 0.025` boxes until we moved loss decoding to `float32` around a `16 px` log-scale prior (`BOX_PRIOR_NORM = 0.025`) with 3-cell multi-positive assignment and IoU-aware Varifocal loss.
-- **Fixed `0.30 m` GSD vs. variable-scale imagery:** because the models only see `0.30 m/px` during training, external datasets like DIOR (`800×800`, `0.10–1.0 m/px`) contain cars ranging from `6 px` to `60 px`. Our standalone ONNX script (`export_onnx/inference.py`) handles this at inference time with multi-scale `640×640` sliding-window tiling (`--scales auto`).
+- **Fixed `0.30 m` GSD vs. variable-scale imagery:** because the models only see `0.30 m/px` during training, external datasets like DIOR (`800×800`, `0.10–1.0 m/px`) contain cars ranging from `6 px` to `60 px`. Our standalone inference script (`export_onnx/inference.py`, supporting VART/XIR `.xmodel` on EVK1000) handles this at inference time with multi-scale `640×640` sliding-window tiling (`--scales auto`).
 
 | Stride | Grid (`640×640`) | Cell Size | Behavior on Dense xView Parking Lots | Used In |
 | :---: | :---: | :---: | :--- | :--- |
 | **`16`** | `40×40` | `16×16 px` | Too coarse — neighboring cars collide in 1 cell | `TinyViT` attention stage only |
 | **`14`** | `46×46` | `14×14 px` | Borderline — 1 car fills 1 token | Raw `DINOv2` backbone |
-| **`8`** | `80×80` | `8×8 px` | Sweet spot for edge — clean separation + fast TensorRT | `MobileNet`, `TinyViT`, `YOLOv8s P3` |
+| **`8`** | `80×80` | `8×8 px` | Sweet spot for edge — clean separation + fast EVK1000 DPU | `MobileNet`, `TinyViT`, `YOLOv8s P3` |
 | **`7`** | `92×92` | `7×7 px` | High-density teacher supervision (`2×` upsample) but big computational cost!! | `DINOv2Detector` output |
 
 ## 7. Conclusion — Why the CNN Outperforms the Foundation Model on Satellite Vehicle Detection
